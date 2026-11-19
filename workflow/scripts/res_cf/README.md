@@ -21,12 +21,10 @@ below, no land-use, grid or permitting exclusions are applied.
 | `d1_area_average.py` | `area_average` | `resources/timeseries/{area}_{tech}_area-average_{start_date}_{end_date}.parquet` |
 | `d2_bestsite_p95.py` | `bestsite_p95` | `resources/timeseries/{area}_{tech}_bestsite-p95_{start_date}_{end_date}.parquet` |
 | `d3_anchor_colo.py` | `anchor_colo` | `resources/timeseries/{area}_{tech}_anchor-colo-n{N}_{start_date}_{end_date}.parquet` |
-| `d4_tilt_mix.py` | `tilt_mix` | `resources/timeseries/{area}_solar_tilt-mix-n{N}_{start_date}_{end_date}.parquet` |
-| `d5_multi.py` | `multi` | `resources/timeseries/{area}_{tech}_multi-n{N}_{start_date}_{end_date}.parquet` |
 
 `{area}` is a key of `areas:` (`DEU`, `VIC1`, …), `{tech}` is one of the three
 technologies, and the dates are `YYYYMMDD`. Every d-stage reads the cutout and the
-onshore geometry; all except `tilt_mix` also read the offshore geometry. Shared
+onshore and offshore geometries. Shared
 code sits in `_helpers_res_cf.py` and `workflow/common/`.
 
 ## Geometry (a, b)
@@ -101,7 +99,7 @@ in the root README.
 checkout, so every git worktree shares its downloads; `LCOX_STORE` points a
 checkout elsewhere at the same store (`common/_paths.py`).
 
-## Capacity factors (d1–d5)
+## Capacity factors (d1–d3)
 
 ### Technology settings
 
@@ -113,8 +111,7 @@ checkout elsewhere at the same store (`common/_paths.py`).
 
 Wind uses `wind_cf.smooth` (atlite's smoothed power curve, off by default; see
 the comment in `config/config.yaml`) and `wind_cf.add_cutout_windspeed` (keeps
-the cut-out wind speed when smoothing). `d4` uses `pv_panel` but sets its own
-orientations. All series are clipped to [0, 1] and indexed by an hourly
+the cut-out wind speed when smoothing). All series are clipped to [0, 1] and indexed by an hourly
 `DatetimeIndex` named `time`.
 
 ### Land-sea eligibility and area weighting
@@ -131,13 +128,13 @@ disables the cut). The land fraction comes from `eligibility_source`:
 
 Offshore wind is never cut. The surviving fractions are multiplied by cos(lat),
 where lat is the cell's latitude, so that averages and percentiles are weighted by
-physical area rather than by degree area. `d1`, `d2` and `d3` use these weights;
-`d4` and `d5` select cells as described in their sections. Background is in
+physical area rather than by degree area. `d1`, `d2` and `d3` use these weights.
+Background is in
 `docs/land_eligibility_design.md`.
 
 ### The P95 cell
 
-`d2`, `d3` (for its anchor) and `d4` use the same selection: compute each cell's
+`d2` and `d3` (for its anchor) use the same selection: compute each cell's
 annual-mean CF, take the area-weighted 95th percentile of those means over the
 weighted cells, and pick the cell whose mean is closest to it. The output is that
 one cell's hourly series, so it is the profile of an actual site.
@@ -176,44 +173,20 @@ The Arrow schema metadata carries `site_coords` (`{column: {lat, lon}}`),
 correlation and distance per candidate, candidate counts, the settings used, and
 a timestamp).
 
-### d4 — `tilt-mix-n{N}`
-
-Solar only. Finds the P95 cell of the `latitude_optimal` CF, weighting each cell
-by its overlap with the geometry × cos(lat), then sweeps N
-azimuths evenly spaced over the equator-facing direction ± 90° (south, 180°, in
-the northern hemisphere; north, 0°, in the southern). With an odd N the
-equator-facing azimuth is one of them. For each azimuth, the slope (0–90° in 1°
-steps) that maximises annual plane-of-array irradiance is found with the
-Hay-Davies model on that cell's irradiance and solar-position data, and the CF is
-then computed with atlite at that slope and azimuth. Columns are
-`solar_az{azimuth}`.
-
-### d5 — `multi-n{N}`
-
-Candidate cells for siting inside the solve. It takes every cell whose centre lies
-in the geometry (the offshore one for `wind-offshore`) and keeps a regular
-lattice of them, every k-th cell in both grid directions with
-k = round(sqrt(cells inside / N)). If that gives more than N cells it keeps the N
-with the highest mean CF, and if fewer it adds the highest-mean remaining cells.
-An area with N or fewer cells uses all of them. Columns are `{tech}@c00`,
-`{tech}@c01`, … in grid order, with `site_coords` in the schema metadata.
-
 ## How the solve uses the series
 
 Each row of a scenario table names a `tech`, `variant`, `area` and window,
 and `solve_network` reads
 `resources/timeseries/{area}_{tech}_{variant}_{start_date}_{end_date}.parquet`
 for every non-grid row of the run. Costs are looked up in
-the assumptions' `res` block by the column's tech key; `solar_az*` columns use the
-`solar` entry.
+the assumptions' `res` block by the column's tech key.
 
-- **Single site** (`area-average`, `bestsite-p95`, `tilt-mix-n{N}`): the columns
+- **Single site** (`area-average`, `bestsite-p95`): the columns
   of all inputs are joined into one frame and each becomes one generator on a
   single electricity bus. Two inputs with the same column name are an error.
-- **Multi-site** (`anchor-colo-n{N}`, `multi-n{N}`): triggered when any column
+- **Multi-site** (`anchor-colo-n{N}`): triggered when any column
   contains `@`. Each column becomes a site on its own bus, joined by an HVDC link
-  to the demand site, which is the `demand_site` column's cell for `anchor-colo`, or
-  the area's representative point for `multi`. Every CF input of such a run must
+  to the demand site, the `demand_site` column's cell. Every CF input of such a run must
   then use `@` columns, so the two groups cannot be mixed in one run.
 
 ## Tools outside the workflow

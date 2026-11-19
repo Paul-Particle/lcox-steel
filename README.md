@@ -83,8 +83,6 @@ lcox-steel/
 │   │   │   ├── d1_area_average.py             # area-average hourly CF per tech
 │   │   │   ├── d2_bestsite_p95.py             # best-site P95 + anchored RES-mix CF
 │   │   │   ├── d3_anchor_colo.py              # anchor co-located CF
-│   │   │   ├── d4_tilt_mix.py                 # orientation-resolved solar CF sweep
-│   │   │   ├── d5_multi.py                    # per-cell candidate grid (multi-site siting)
 │   │   │   ├── spot_check_cutout.py           # standalone cutout inspection (NOT in the DAG)
 │   │   │   ├── _helpers_res_cf.py             # shared helpers for the CF scripts
 │   │   │   ├── reference/                     # Hannah's original scripts, verbatim (for side-by-side diffs)
@@ -371,7 +369,7 @@ Name scenarios with **dashes** between words (`VIC-2025-solar-ewin`,
 `DE-2023-grid-p95`), not underscores. The underscore is the field separator in
 the names these compose into (a run's folder is `<scenario>_<run>`), so reserving
 it keeps the boundaries legible at a glance. Route, tech and variant follow the
-same rule (`moe-eaf`, `wind-onshore`, `area-average`, `tilt-mix-n7`).
+same rule (`moe-eaf`, `wind-onshore`, `area-average`, `anchor-colo-n3`).
 
 The **`area`** column is the exception — it keeps underscores, because official
 market-zone codes use them (`DE_LU`). The registry is the top-level `areas:`
@@ -546,11 +544,6 @@ weekly PLD and is otherwise unvalidated. Raw CMO is kept as `cmo_brl` in the
 **Capacity factors** (`resources/timeseries/{area}_{tech}_area-average_{start}_{end}.parquet`):
 hourly parquet, `DatetimeIndex` named `time`, one column whose name *is* the tech
 key (`solar`, `wind-onshore`, …) with values in [0, 1].
-
-**Solar tilt-mix** (`resources/timeseries/{area}_solar_tilt-mix-n{N}_{start}_{end}.parquet`):
-same index, **multiple columns** — one per orientation in the sweep (`solar_az0`,
-`solar_az30`, …). `solve_network` concatenates columns from all CF inputs into one
-multi-tech frame.
 
 **Results**: each run's folder, `results/{scenario}/.runs/{scenario}_{run}/`,
 holds the full solved PyPSA network (`outputs/{scenario}_{run}.nc`), its report
