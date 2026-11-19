@@ -203,5 +203,3 @@ the assumptions' `res` block by the column's tech key.
   `bash workflow/scripts/res_cf/download_cutouts_batch.sh cutouts/DEU_20240101_20241231.nc`.
 - Each Python script has hardcoded defaults at the top so it can run without
   Snakemake.
-- `reference/hannah-pypsa-lcoe-lcoh/` is a copy of an earlier pipeline kept as
-  reference material. It is not part of the workflow.

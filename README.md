@@ -85,7 +85,6 @@ lcox-steel/
 │   │   │   ├── d3_anchor_colo.py              # anchor co-located CF
 │   │   │   ├── spot_check_cutout.py           # standalone cutout inspection (NOT in the DAG)
 │   │   │   ├── _helpers_res_cf.py             # shared helpers for the CF scripts
-│   │   │   ├── reference/                     # Hannah's original scripts, verbatim (for side-by-side diffs)
 │   │   │   └── README.md                      # author's notes on the CF methodology (WIP)
 │   │   ├── solve/                  # PyPSA investment model
 │   │   │   ├── build_network.py    # network construction (pure, importable)
