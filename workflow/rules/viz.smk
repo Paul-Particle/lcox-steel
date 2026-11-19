@@ -130,29 +130,3 @@ rule plot_lcos_bars:
         "logs/plot_lcos_bars/{scenario}.log",
     script:
         "../scripts/viz/outputs/plot_lcos_bars.py"
-
-
-rule plot_siting_map:
-    """Multi-site only: geographic map of chosen sites + HVDC links for one run."""
-    input:
-        network="results/{scenario}/.runs/{scenario}_{run}/outputs/{scenario}_{run}.nc",
-    output:
-        png="results/{scenario}/.runs/{scenario}_{run}/plots/siting_map_{scenario}_{run}.png",
-        html="results/{scenario}/.runs/{scenario}_{run}/plots/siting_map_{scenario}_{run}.html",
-    log:
-        "logs/plot_siting_map/{scenario}/{run}.log",
-    script:
-        "../scripts/viz/diagnostics/plot_siting_map.py"
-
-
-rule plot_site_capacity_bars:
-    """Multi-site only: per-site built capacity + HVDC link MW for one run."""
-    input:
-        network="results/{scenario}/.runs/{scenario}_{run}/outputs/{scenario}_{run}.nc",
-    output:
-        png="results/{scenario}/.runs/{scenario}_{run}/plots/site_capacity_bars_{scenario}_{run}.png",
-        html="results/{scenario}/.runs/{scenario}_{run}/plots/site_capacity_bars_{scenario}_{run}.html",
-    log:
-        "logs/plot_site_capacity_bars/{scenario}/{run}.log",
-    script:
-        "../scripts/viz/outputs/plot_site_capacity_bars.py"

@@ -94,8 +94,8 @@ lcox-steel/
 │   │   └── viz/                    # reporting + Plotly figures
 │   │       ├── compile_report.py   # post-solve cost accounting → one run's report
 │   │       ├── pick_best_run.py    # copies the run that stands for a scenario up into it
-│   │       ├── outputs/            # result plots: capacity bars, LCOS breakdown, per-site capacity
-│   │       ├── diagnostics/        # checks: CF heatmap, siting map, DE price vs residual demand
+│   │       ├── outputs/            # result plots: capacity bars, LCOS breakdown
+│   │       ├── diagnostics/        # checks: CF heatmap
 │   │       ├── _run_display.py     # run labels, shared by the plots
 │   │       └── style.py            # FCA Plotly template + colormap
 │   └── common/                     # shared, cross-pipeline Python
