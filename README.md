@@ -87,7 +87,7 @@ lcox-steel/
 │   │   │   ├── d5_multi.py                    # per-cell candidate grid (multi-site siting)
 │   │   │   ├── spot_check_cutout.py           # standalone cutout inspection (NOT in the DAG)
 │   │   │   ├── _helpers_res_cf.py             # shared helpers for the CF scripts
-│   │   │   ├── reference/                     # Hannah's original scripts, verbatim (for side-by-side diffs)
+│   │   │   ├── reference/                     # an earlier pipeline's scripts, verbatim (for side-by-side diffs)
 │   │   │   └── README.md                      # author's notes on the CF methodology (WIP)
 │   │   ├── solve/                  # PyPSA investment model
 │   │   │   ├── build_network.py    # network construction (pure, importable)
