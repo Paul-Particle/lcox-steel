@@ -20,6 +20,18 @@ rule solve_network:
                 within=scenarios_df,
             ),
         ),
+        # A national run's charges: one parquet per area it draws electricity
+        # in, its grid regimes, its charges on consumption and its connection
+        # costs (see scripts/solve/national_fees.py). Every line of the run, any
+        # tech, as a RES-only run pays the charges on consumption too. A proxy
+        # run asks for none and keeps the assumptions' `grid` fees.
+        charges=collect(
+            "resources/electricity_charges/{item.area}_{item.start_date}_{item.end_date}.parquet",
+            item=lookup(
+                query="scenario == '{scenario}' and run == '{run}' and electricity_charges == 'national'",
+                within=scenarios_df,
+            ),
+        ),
         # Every input series of the run, in the order its rows list them.
         timeseries=collect(
             "resources/timeseries/{item.area}_{item.tech}_{item.variant}_{item.start_date}_{item.end_date}.parquet",

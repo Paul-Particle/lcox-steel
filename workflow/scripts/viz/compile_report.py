@@ -41,7 +41,7 @@ from common._report_schema import (
     write_report_file,
 )
 from scripts.solve._helpers_solve import (
-    annuity_factor, deep_merge, find_transport_legs, mean_year_hours, read_run_inputs,
+    annuity_factor, deep_merge, electricity_draw_ports, find_transport_legs, mean_year_hours, read_run_inputs,
 )
 
 if "snakemake" not in globals():
@@ -262,17 +262,6 @@ def _emissions_breakdown(
     link_p0 = n.links_t.p0.reindex(columns=n.links.index, fill_value=0.0)
     link_p1 = n.links_t.p1.reindex(columns=n.links.index, fill_value=0.0)
     store_e = n.stores_t.e.reindex(columns=n.stores.index, fill_value=0.0)
-    # bus2 is optional, so a route whose links all take their electricity on
-    # bus0 has neither the column nor the frame.
-    link_p2 = (n.links_t["p2"].reindex(columns=n.links.index, fill_value=0.0)
-               if "p2" in n.links_t else link_p0 * 0.0)
-    link_bus2 = (n.links["bus2"] if "bus2" in n.links.columns
-                 else pd.Series("", index=n.links.index))
-    # And bus3, which only the H2 shaft uses: the preheat on its H2 feed.
-    link_p3 = (n.links_t["p3"].reindex(columns=n.links.index, fill_value=0.0)
-               if "p3" in n.links_t else link_p0 * 0.0)
-    link_bus3 = (n.links["bus3"] if "bus3" in n.links.columns
-                 else pd.Series("", index=n.links.index))
 
     # The destination is found by who feeds it rather than by name, so the bus
     # can be renamed in build_network without breaking the report.
@@ -346,51 +335,45 @@ def _emissions_breakdown(
     supplied = generated + discharged
     home_intensity = ((carried + stored_carried) / supplied).where(supplied > 0, 0.0)
 
-    # Which links draw electricity is read off the network — on bus0 as their
-    # input (an electrolyser, a MOE cell) or on bus2 alongside the conversion
-    # they exist for (a shaft's auxiliaries, the furnace's melt) — and either way
-    # PyPSA reads a positive port flow as withdrawn from that bus, so both are
-    # positive as they stand. The schema's list is what the report has columns
-    # for, so a new drawing link is an error here rather than a silent hole in
-    # the total.
+    # Which links draw electricity is read off the network by
+    # `electricity_draw_ports`, the one place that decides it, so the charges on
+    # consumption the solve priced and these rows count the same MWh: on bus0 as
+    # their input (an electrolyser, a MOE cell), on bus2 alongside the conversion
+    # they exist for (a shaft's auxiliaries, the furnace's melt), on bus3 the H2
+    # preheat. PyPSA reads a positive port flow as withdrawn from that bus, so
+    # every draw is positive as it stands. The schema's list is what the report
+    # has columns for, so a new drawing link is an error here rather than a
+    # silent hole in the total. The lines and the battery are no users: what
+    # they lose is charged below.
     electricity_mwh = {}
     electricity_by_user = {}
-    for link in n.links.index:
-        if n.links.at[link, "carrier"] == "HVDC":
-            continue    # a line rather than a user; its loss is charged below
-        if n.links.at[link, "carrier"] == "battery":
-            continue    # storage moves a draw between hours rather than making
-            # one; what it keeps is charged as battery_losses
-        on_bus0 = n.buses.at[n.links.at[link, "bus0"], "carrier"] == "AC"
-        bus2 = link_bus2[link]
-        if not on_bus0 and not (bus2 and n.buses.at[bus2, "carrier"] == "AC"):
-            continue
-        if link not in ELECTRICITY_USERS:
-            raise ValueError(
-                f"{link} draws electricity but the report has no field for it. Add it "
-                f"to ELECTRICITY_USERS in common/_report_schema.py, or its draw goes "
-                f"missing from the run's total while every share still reads 100 %."
-            )
-        draw, bus = ((link_p0[link], n.links.at[link, "bus0"]) if on_bus0
-                     else (link_p2[link], bus2))
-        intensity = destination_intensity if bus == destination_bus else home_intensity
-        electricity_mwh[link] = float(draw.sum()) * annual
-        electricity_by_user[link] = float((draw * intensity).sum()) * annual
-        # A second draw on bus3 is reported under the user it is for, not the
-        # link it is on: the H2 shaft's preheat sits with the blend shaft's, so
-        # the preheat has one row whichever shaft drew it.
-        bus3 = link_bus3[link]
-        if bus3 and n.buses.at[bus3, "carrier"] == "AC":
+    for link, port, bus in electricity_draw_ports(n):
+        if port < 3:
+            if link not in ELECTRICITY_USERS:
+                raise ValueError(
+                    f"{link} draws electricity but the report has no field for it. Add it "
+                    f"to ELECTRICITY_USERS in common/_report_schema.py, or its draw goes "
+                    f"missing from the run's total while every share still reads 100 %."
+                )
+            user = link
+        else:
+            # A second draw on bus3 is reported under the user it is for, not the
+            # link it is on: the H2 shaft's preheat sits with the blend shaft's, so
+            # the preheat has one row whichever shaft drew it.
             if link not in SECOND_DRAWS:
                 raise ValueError(
-                    f"{link} draws electricity on bus3 but the report does not know "
+                    f"{link} draws electricity on bus{port} but the report does not know "
                     f"what for. Name the user it belongs to in SECOND_DRAWS."
                 )
             user = SECOND_DRAWS[link]
-            intensity = destination_intensity if bus3 == destination_bus else home_intensity
-            electricity_mwh[user] = electricity_mwh.get(user, 0.0) + float(link_p3[link].sum()) * annual
-            electricity_by_user[user] = (electricity_by_user.get(user, 0.0)
-                                         + float((link_p3[link] * intensity).sum()) * annual)
+        # PyPSA's netCDF export drops a port's frame, or a link's column in it,
+        # when every value is zero.
+        flow = n.links_t[f"p{port}"] if f"p{port}" in n.links_t else pd.DataFrame(index=n.snapshots)
+        draw = flow.reindex(columns=n.links.index, fill_value=0.0)[link]
+        intensity = destination_intensity if bus == destination_bus else home_intensity
+        electricity_mwh[user] = electricity_mwh.get(user, 0.0) + float(draw.sum()) * annual
+        electricity_by_user[user] = (electricity_by_user.get(user, 0.0)
+                                     + float((draw * intensity).sum()) * annual)
     emissions = dict(electricity_by_user)
     electricity_t = sum(electricity_by_user.values())
 
@@ -491,6 +474,45 @@ def _marginal_costs(static: pd.DataFrame, flow_t: pd.DataFrame, mc_t: pd.DataFra
     return total
 
 
+def _national_bill(n: pypsa.Network, generator: str) -> dict | None:
+    """The bill the solve recorded for one grid connection of a national run, or None.
+
+    scripts/solve/national_fees.py writes it to n.meta["national_charges"]: the
+    regime the connection was billed under, its rates, the fixed €/yr and the
+    connection's fixed sum the network costs do not carry. A proxy run, and a
+    connection in an area without a workbook, has none and reads the
+    assumptions' `grid` fees.
+    """
+    return ((n.meta.get("national_charges") or {}).get("meters") or {}).get(generator)
+
+
+def _outside_network(n: pypsa.Network, generator: str) -> tuple[float, float]:
+    """A connection's yearly costs in no network cost: (the regime's fixed €/yr,
+    the connection's fixed one-off sum per year). Both zero without a national bill."""
+    bill = _national_bill(n, generator)
+    if bill is None:
+        return 0.0, 0.0
+    return float(bill["fixed_eur_per_year"]), float(bill["connection"]["lump_sum_eur_per_year"])
+
+
+def _consumption_charge(n: pypsa.Network, side: str) -> float:
+    """What a national run's area charged one side's consumption, €/yr (negative
+    for a subsidy): `origin`, or `destination` for an export's furnace."""
+    consumption = (n.meta.get("national_charges") or {}).get("consumption") or {}
+    return float((consumption.get(side) or {}).get("eur_per_year") or 0.0)
+
+
+def _connection_rates(n: pypsa.Network, generator: str, grid_cfg: dict, wacc: float) -> tuple[float, float]:
+    """A connection's (annualised capex, capacity charge), € per MW and year, as it was priced."""
+    bill = _national_bill(n, generator)
+    if bill is None:
+        return (annuity_factor(wacc, grid_cfg["connection_financing_period"]) * grid_cfg["connection_capex_eur_per_mw"],
+                float(grid_cfg["fee_eur_per_mw_per_year"]))
+    connection = bill["connection"]
+    return (float(connection["annuity_factor"]) * float(connection["capex_eur_per_mw"]),
+            float(bill["capacity_eur_per_mw_per_year"]))
+
+
 def _cost_breakdown(n: pypsa.Network) -> dict[str, float]:
     """Annualised cost per system component group, €/yr; sums to the total.
 
@@ -547,12 +569,15 @@ def _cost_breakdown(n: pypsa.Network) -> dict[str, float]:
         # Generator marginal costs are zero except grid imports (energy price
         # + volumetric fee) and gas, which gets its own group below — so the
         # generic sum minus gas lands in the grid bucket.
+        # Plus, on a national run, what its tariff bills outside the network
+        # costs: the regime's fixed €/yr and the connection's fixed one-off sum.
         "grid": grid_capital
         + _marginal_costs(
             gens.drop(index=["gas_supply", "destination_supply"], errors="ignore"),
             n.generators_t.p,
             n.generators_t.marginal_cost,
-        ) * annual_scale,
+        ) * annual_scale
+        + sum(_outside_network(n, "grid_import")),
         # Gas bill incl. any carbon price (both live on the gas_supply
         # generator's marginal cost).
         "gas": gen_marginal("gas_supply"),
@@ -576,7 +601,15 @@ def _cost_breakdown(n: pypsa.Network) -> dict[str, float]:
         # The destination furnace's own power, kept out of the grid group so an
         # export run shows what it pays at each end.
         "destination_electricity": (gen_capital("destination_supply")
-                              + gen_marginal("destination_supply")),
+                              + gen_marginal("destination_supply")
+                              + sum(_outside_network(n, "destination_supply"))),
+        # What a national run's area charged on the electricity the plant's
+        # processes drew, from the grid or its own renewables: negative where a
+        # subsidy (DEU's Strompreiskompensation). The origin's users, and on an
+        # export the destination's furnace. Part of the objective the solve
+        # minimised (scripts/solve/national_fees.py); zero on a proxy run.
+        "consumption_charges": _consumption_charge(n, "origin"),
+        "destination_consumption_charges": _consumption_charge(n, "destination"),
     }
 
 
@@ -760,26 +793,38 @@ def _leaf_breakdown(
     # destination furnace's, each financed where it stands.
     grid_cfg = assumptions["grid"]
 
+    # A national run's connection is priced at its tariff regime's rates rather
+    # than the assumptions' (`_connection_rates`), and its bill (n.meta, see
+    # `_national_bill`) says what its fees came to: everything it billed but the
+    # capacity charge is the `fee` leaf, the per-MWh rates (the hourly fee
+    # column, the regime's own rate) and the regime's fixed €/yr; the
+    # connection's fixed one-off sum is connection capex.
     def split_connection(generator: str, wacc: float, group_total: float, prefix: str) -> None:
         connection = generator_capital(generator)
+        fixed, lump_sum = _outside_network(n, generator)
         if connection:
-            annual_capex = (annuity_factor(wacc, grid_cfg["connection_financing_period"])
-                            * grid_cfg["connection_capex_eur_per_mw"])
-            yearly_fee = grid_cfg["fee_eur_per_mw_per_year"]
+            annual_capex, yearly_fee = _connection_rates(n, generator, grid_cfg, wacc)
             fee_share = yearly_fee / (annual_capex + yearly_fee) if (annual_capex + yearly_fee) else 0.0
             leaves[f"{prefix}_capacity_fee"] = connection * fee_share
             leaves[f"{prefix}_connection_capex"] = connection * (1.0 - fee_share)
-        mwh = (float(n.generators_t.p[generator].sum()) * annual_scale
-               if generator in n.generators.index else 0.0)
-        leaves[f"{prefix}_fee"] = mwh * float(grid_cfg["fee_eur_per_mwh"])
-        leaves[f"{prefix}_market"] = group_total - connection - leaves[f"{prefix}_fee"]
+        leaves[f"{prefix}_connection_capex"] += lump_sum
+        bill = _national_bill(n, generator)
+        if bill is not None:
+            leaves[f"{prefix}_fee"] = (float(bill["bill_eur_per_year"])
+                                       - float(bill["capacity_eur_per_mw_per_year"]) * float(bill["p_nom_mw"]))
+        else:
+            mwh = (float(n.generators_t.p[generator].sum()) * annual_scale
+                   if generator in n.generators.index else 0.0)
+            leaves[f"{prefix}_fee"] = mwh * float(grid_cfg["fee_eur_per_mwh"]) + fixed
+        leaves[f"{prefix}_market"] = (group_total - connection - lump_sum - leaves[f"{prefix}_fee"])
 
     split_connection("grid_import", origin_wacc, breakdown["grid"], "grid")
     split_connection("destination_supply", assumptions["finance"]["destination_wacc"],
                      breakdown["destination_electricity"], "destination_grid")
 
     # -- what is already as fine as the model cuts it
-    for group in ("transmission", "iron_or_hbi_store", "steel_store", "transport"):
+    for group in ("transmission", "iron_or_hbi_store", "steel_store", "transport",
+                  "consumption_charges", "destination_consumption_charges"):
         leaves[group] = breakdown[group]
 
     # Every group is either split into leaves or carried into one, so the leaves
@@ -815,8 +860,12 @@ def _leaf_breakdown(
     destination_mwh = (float(n.generators_t.p["destination_supply"].sum())
                        * annual_scale if "destination_supply" in n.generators.index
                        else 0.0)
+    # What is charged on the origin's consumption is part of its system's cost,
+    # and the destination's part of the furnace's.
     home_cost = sum(breakdown[group] for group in
-                    ("res", "grid", "battery", "transmission"))
+                    ("res", "grid", "battery", "transmission", "consumption_charges"))
+    destination_cost = (breakdown["destination_electricity"]
+                        + breakdown["destination_consumption_charges"])
     home_mwh = electricity["generation_mwh"] - destination_mwh
     home_rate = home_cost / home_mwh if home_mwh > 0 else 0.0
     # The furnace melts on whichever system it stands in; everything else is at
@@ -853,7 +902,7 @@ def _leaf_breakdown(
         )
     jobs = {
         "reduction": reduction_mwh * home_rate,
-        "eaf": breakdown["destination_electricity"] if melts_abroad else melt_mwh * home_rate,
+        "eaf": destination_cost if melts_abroad else melt_mwh * home_rate,
         "electrolyser": electrolyser_mwh * home_rate,
         "briquetting": briquetting_mwh * home_rate,
         "losses": losses_mwh * home_rate,
@@ -862,7 +911,7 @@ def _leaf_breakdown(
     # rather than by what was bought, so the two cuts have to land on the same
     # number. A job that swallowed another's megawatt-hours would still close on
     # the bill, which is what the megawatt-hour check above is separately for.
-    electricity_bill = home_cost + breakdown["destination_electricity"]
+    electricity_bill = home_cost + destination_cost
     job_total = sum(jobs.values())
     if abs(job_total - electricity_bill) > max(1.0, 1e-9 * abs(electricity_bill)):
         raise ValueError(
@@ -1071,15 +1120,27 @@ def _iron_produced_t(n: pypsa.Network) -> float:
     return float(sum(-n.links_t.p1[link].sum() for link in ORE_LINKS if link in n.links.index))
 
 
-def _capacity_fee_share(grid_cfg: dict, wacc: float) -> float:
-    """The yearly capacity fee's share of a grid connection's yearly cost.
+def _capacity_fee_share(n: pypsa.Network, generator: str, grid_cfg: dict, wacc: float) -> float:
+    """The yearly capacity fee's share of a grid connection's yearly cost per MW.
 
     A connection's `capital_cost` is its annuitised capex plus the fee per MW and
-    year, so the share carries over to whatever size the solve built.
+    year, so the share carries over to whatever size the solve built. At the
+    assumptions' rates, or a national run's tariff regime's (`_connection_rates`).
     """
-    annual_capex = annuity_factor(wacc, grid_cfg["connection_financing_period"]) * grid_cfg["connection_capex_eur_per_mw"]
-    yearly_fee = grid_cfg["fee_eur_per_mw_per_year"]
+    annual_capex, yearly_fee = _connection_rates(n, generator, grid_cfg, wacc)
     return yearly_fee / (annual_capex + yearly_fee) if (annual_capex + yearly_fee) else 0.0
+
+
+def _fee_eur_per_mwh(n: pypsa.Network, generator: str, grid_cfg: dict) -> float:
+    """The €/MWh a connection's imports paid on top of the market price, on average.
+
+    The assumptions' volumetric fee, or on a national run the hourly fee column
+    and the regime's own rate (the fixed €/yr is not per MWh and not in it).
+    """
+    bill = _national_bill(n, generator)
+    if bill is None:
+        return float(grid_cfg["fee_eur_per_mwh"])
+    return float(bill["hourly_fee_eur_per_mwh"]) + float(bill["energy_eur_per_mwh"])
 
 
 def _store_discharged(n: pypsa.Network, store: str, hours_per_year: float) -> float:
@@ -1134,6 +1195,16 @@ def extract_summary(
         **run,
         "total_annual_cost_meur": sum(breakdown.values()) / 1e6,
     }
+    # How the run's electricity was charged, and on a national run the regime
+    # each connection was billed under (see `_national_bill`). A network solved
+    # before the distinction was proxy.
+    summary["electricity_charges"] = n.meta.get("electricity_charges", "proxy")
+    for generator, prefix in (("grid_import", "grid"), ("destination_supply", "destination_grid")):
+        bill = _national_bill(n, generator)
+        if bill is not None:
+            summary["electricity_consumer"] = bill.get("consumer")
+            summary[f"{prefix}_tariff_regime"] = bill["regime"]
+            summary[f"{prefix}_utilisation_hours"] = bill["utilisation_hours"]
     # Per-group annual cost columns, zeros written out: they stack to the total,
     # so a group this route has no component for contributed nothing — which is
     # a result, not a gap. plot_lcos_bars stacks these.
@@ -1177,7 +1248,8 @@ def extract_summary(
     elec_gens = [g for g in n.generators.index if g != "gas_supply"]
     elec_mwh = (float(n.generators_t.p[elec_gens].sum().sum()) * annual_scale) if elec_gens else 0.0
     elec_cost = sum(breakdown[k]
-                    for k in ("res", "battery", "grid", "transmission", "destination_electricity"))
+                    for k in ("res", "battery", "grid", "transmission", "destination_electricity",
+                              "consumption_charges", "destination_consumption_charges"))
     lcoe = elec_cost / elec_mwh if elec_mwh > 0 and elec_cost > 0 else float("nan")
     if lcoe == lcoe:  # not NaN
         summary["lcoe_eur_per_mwh"] = lcoe
@@ -1204,6 +1276,12 @@ def extract_summary(
             if bool(gi.at["grid_import", "p_nom_extendable"]):
                 grid_conn = float(gi.at["grid_import", "capital_cost"] * gi.at["grid_import", "p_nom_opt"])
             grid_energy = _marginal_costs(gi, n.generators_t.p, n.generators_t.marginal_cost) * annual_scale
+            # A national run's fixed €/yr is billed with the energy, the
+            # connection's fixed sum with the connection, so the parts close on
+            # the `grid` group.
+            fixed, lump_sum = _outside_network(n, "grid_import")
+            grid_conn += lump_sum
+            grid_energy += fixed
             grid_mwh = float(n.generators_t.p["grid_import"].sum()) * annual_scale
 
         components = {
@@ -1215,6 +1293,10 @@ def extract_summary(
             # Zero on a domestic route, which builds no destination supply. It is a
             # part like the others so the decomposition still closes on LCOE.
             "lcoe_destination_electricity": breakdown["destination_electricity"],
+            # A national run's charges on consumption, both sides, over the same
+            # MWh: negative where a subsidy. Zero on a proxy run.
+            "lcoe_consumption_charges": (breakdown["consumption_charges"]
+                                         + breakdown["destination_consumption_charges"]),
         }
         res_total = sum(components[f"lcoe_{field_stem(tech)}"] for tech in RES_TECHS)
         summary["lcoe_renewables_eur_per_mwh"] = res_total / elec_mwh
@@ -1258,14 +1340,15 @@ def extract_summary(
         # up to the all-in delivered electricity price (not mixed bases).
         if grid_mwh > 0:
             if grid_energy > 0:
-                fee = float(assumptions["grid"]["fee_eur_per_mwh"])
+                fee = _fee_eur_per_mwh(n, "grid_import", assumptions["grid"])
                 summary["grid_price_eur_per_mwh"] = max(grid_energy / grid_mwh - fee, 0.0)
                 summary["grid_fee_eur_per_mwh"] = fee
             if grid_conn > 0:
                 summary["grid_connection_eur_per_mwh_imported"] = grid_conn / grid_mwh
                 # Its two halves, as the cost leaves split it: the capital and the
                 # capacity fee per MW and year.
-                share = _capacity_fee_share(assumptions["grid"], assumptions["finance"]["origin_wacc"])
+                share = _capacity_fee_share(n, "grid_import", assumptions["grid"],
+                                            assumptions["finance"]["origin_wacc"])
                 summary["grid_connection_capex_eur_per_mwh_imported"] = grid_conn * (1 - share) / grid_mwh
                 summary["grid_capacity_fee_eur_per_mwh_imported"] = grid_conn * share / grid_mwh
 
@@ -1283,7 +1366,7 @@ def extract_summary(
                 n.generators.loc[["destination_supply"]],
                 n.generators_t.p, n.generators_t.marginal_cost,
             )
-            fee = float(assumptions["grid"]["fee_eur_per_mwh"])
+            fee = _fee_eur_per_mwh(n, "destination_supply", assumptions["grid"])
             summary["destination_grid_price_eur_per_mwh"] = destination_energy / destination_mwh - fee
             summary["destination_grid_fee_eur_per_mwh"] = fee
             # The connection's capital and capacity fee over the same MWh, which
@@ -1293,7 +1376,8 @@ def extract_summary(
                           if bool(n.generators.at["destination_supply", "p_nom_extendable"]) else 0.0)
             summary["destination_grid_connection_eur_per_mwh_imported"] = (
                 connection / (destination_mwh * annual_scale))
-            share = _capacity_fee_share(assumptions["grid"], assumptions["finance"]["destination_wacc"])
+            share = _capacity_fee_share(n, "destination_supply", assumptions["grid"],
+                                        assumptions["finance"]["destination_wacc"])
             summary["destination_grid_connection_capex_eur_per_mwh_imported"] = (
                 connection * (1 - share) / (destination_mwh * annual_scale))
             summary["destination_grid_capacity_fee_eur_per_mwh_imported"] = (

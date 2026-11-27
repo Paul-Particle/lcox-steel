@@ -23,6 +23,7 @@ import geopandas as gpd
 import pyarrow.parquet as pq
 import pypsa
 
+from scripts.solve import national_fees
 from scripts.solve._helpers_solve import find_transport_legs, read_run_inputs
 from scripts.solve.build_network import build_network, load_assumptions
 
@@ -265,6 +266,31 @@ def main() -> None:
         sites=sites, demand_site=demand_site, transport_legs=transport_legs,
         destination_price=destination_price,
     )
+
+    # A national run: each area's own charges, from its charges parquet (see
+    # scripts/solve/national_fees.py), in place of the assumptions' `grid` fees
+    # build_network priced the connections with. A proxy run reads none and
+    # keeps them.
+    charged_as = run_inputs["electricity_charges"]
+    charge_paths = list(snakemake.input.charges)
+    if (charged_as == "national") != bool(charge_paths):
+        raise ValueError(f"{run}: charged as {charged_as} with {len(charge_paths)} charges parquets")
+    meters, consumption_rates, charge_areas = [], {}, {}
+    if charged_as == "national":
+        charge_areas = national_fees.read_areas(charge_paths)
+        sides = ((national_fees.GRID_IMPORT, run_inputs["origin"], price_series,
+                  assumptions["finance"]["origin_wacc"]),
+                 (national_fees.DESTINATION_SUPPLY, run_inputs["destination"], destination_price,
+                  assumptions["finance"]["destination_wacc"]))
+        meters = [national_fees.Meter(name, charge_areas[area], price, wacc)
+                  for name, area, price, wacc in sides if name in n.generators.index]
+        consumption_rates = national_fees.consumption_rates(
+            n, charge_areas, run_inputs["origin"], run_inputs["destination"])
+
+    def extra_functionality(n: pypsa.Network, snapshots) -> None:
+        _tie_battery_inverter(n, snapshots)
+        national_fees.add_consumption_charges(n, consumption_rates)
+
     log.info(f"optimising with HiGHS (snapshots={len(n.snapshots)})")
     # HiGHS parallelises across cores by default (not governed by OMP_NUM_THREADS).
     # When running many independent solves in parallel (batch runs), pin each to a
@@ -285,11 +311,24 @@ def main() -> None:
         solver_options["solver"] = highs_solver
         if highs_solver == "ipm":
             solver_options["run_crossover"] = os.environ.get("HIGHS_CROSSOVER", "off")
-    status, condition = n.optimize(solver_name="highs", solver_options=solver_options,
-                                   extra_functionality=_tie_battery_inverter)
-    # Anything short of an optimum exports zero capacities that read as the cheapest run.
-    if condition != "optimal":
-        raise RuntimeError(f"{run}: the solver ended with status {status!r}, condition {condition!r}")
+    def solve(n: pypsa.Network, extra) -> tuple[str, str]:
+        return n.optimize(solver_name="highs", solver_options=solver_options, extra_functionality=extra)
+
+    n.meta["electricity_charges"] = charged_as
+    if charged_as == "national":
+        # Once per combination of the grid connections' tariff regimes, and the
+        # cheapest kept (see national_fees): n from here on, which may be a copy.
+        n, combo, tried = national_fees.solve_cheapest(
+            n, run, meters, assumptions["grid"], solve, extra_functionality)
+        n.meta["electricity_charges"] = charged_as
+        n.meta["national_charges"] = national_fees.record(
+            n, meters, combo, tried, assumptions["grid"], charge_areas, run_inputs["origin"],
+            run_inputs["destination"], consumption_rates)
+    else:
+        status, condition = solve(n, extra_functionality)
+        # Anything short of an optimum exports zero capacities that read as the cheapest run.
+        if condition != "optimal":
+            raise RuntimeError(f"{run}: the solver ended with status {status!r}, condition {condition!r}")
 
     battery_energy_mwh = n.stores.at["battery", "e_nom_opt"]
     inverter_mw = n.links.at["battery_charger", "p_nom_opt"]

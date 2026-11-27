@@ -425,7 +425,12 @@ reads the workbook's `assumptions_inputs` and `scenarios_clean` tabs and writes:
 - a scenario's overlay carries the values of its locations' regions (WACCs, plant
   fixed O&M, battery costs), then the overrides the row names. An override names a
   model key and gives it a number, a `±n%` change, or a sensitivity level or region
-  by name (`{"finance.origin_wacc": "+30%", "res.solar.capex_eur_per_mw": "low"}`).
+  by name (`{"finance.origin_wacc": "+30%", "res.solar.capex_eur_per_mw": "low"}`);
+- every line of a scenario carries its `electricity_charges`, `proxy` or
+  `national`, from the row's column of that name (see "Electricity charges"
+  below). A row that leaves it empty, or a workbook without the column, is
+  `proxy`. Name the two cases apart, as their results go to the scenario's
+  name: the convention is a `-proxy-charges` or `-national-charges` ending.
 
 It stops before writing anything if a row cannot be translated, listing each
 problem with the workbook rows that have it. A workbook row named as a model key
@@ -648,7 +653,8 @@ market price it paid, weighted by the hours it drew in, which is below the
 market's yearly average because the furnace chooses cheap hours, and can be
 negative where it melted in hours the price was; b)
 `destination_grid_fee_eur_per_mwh`, the volumetric grid fee
-(`grid.fee_eur_per_mwh`, 0 in the template); c)
+(`grid.fee_eur_per_mwh`, 0 in the template; on a national run, the area's
+per-MWh charges, see "Electricity charges" below); c)
 `destination_grid_connection_capex_eur_per_mwh_imported`, the connection's
 annualised capex; and d) `destination_grid_capacity_fee_eur_per_mwh_imported`,
 its yearly capacity fee per MW, both spread over the MWh it carried. c) and d)
@@ -662,6 +668,68 @@ origin's grid has the same set (`grid_price_eur_per_mwh`, `grid_fee_eur_per_mwh`
 `grid_connection_eur_per_mwh_imported`), per MWh imported at the origin. The
 destination's are blank on every route that makes its steel where it made its
 iron.
+
+**Electricity charges.** A run is charged in one of two ways, set per scenario
+by the scenario table's `electricity_charges` column:
+
+- `proxy`: the generic fees of the assumptions' `grid` block, a capacity fee per
+  MW, a volumetric fee per MWh and the connection capex. Every run before the
+  column existed was charged this way.
+- `national`: each area's own charges, from one workbook per country,
+  `data/electricity_charges/{area}.xlsx` (DEU so far). The rule
+  `build_electricity_charges` reads it into
+  `resources/electricity_charges/{area}.yaml`, and `build_national_charges`
+  writes what a run reads, one parquet per area and period,
+  `resources/electricity_charges/{area}_{start_date}_{end_date}.parquet`: the
+  €/MWh on every imported MWh in its column `fee_per_mwh`, hour by hour, and
+  everything else (the grid regimes, the charges on consumption, the
+  connection costs) as JSON in its metadata. The base time series are not
+  copied; a national run reads them unchanged plus this file for each area it
+  draws electricity in, the origin and, on an export, the destination. An area
+  without a workbook is charged as on a proxy run.
+
+The workbook's `model_variable` says what each charge is levied on:
+
+- *the grid connection* (`fee_eur_per_mw_per_year`, `fee_eur_per_mwh`,
+  `fee_eur_per_year`, `multiplier`): the Leistungs- and Arbeitspreis, the
+  surcharges, metering, the §19 discount. Only a run that buys grid power pays
+  them. The rule cuts them into regimes, linear pieces of the bill that each
+  hold for a band of utilisation hours and annual energy; what every regime
+  charges alike (DEU: the surcharges above the first GWh) is the parquet's
+  `fee_per_mwh`. The solve runs once per regime, each an LP with that
+  regime's band as linear constraints, and keeps the cheapest
+  (scripts/solve/national_fees.py): five solves for a domestic DEU grid run,
+  twenty-five for an export with DEU at both ends. (A single MILP choosing the
+  regime with binary variables was tried and dropped: on a full year it ran
+  over 50 minutes without proving its optimum.) A grid run is assumed to
+  build a connection and import at least 1 GWh a year through it, so the
+  tiered surcharges' higher rate on the first GWh sits in the fixed €/yr of
+  every regime, and the fixed costs are constants added to every regime's
+  cost. The report gives the regime as `grid_tariff_regime` and the hours the
+  connection reached as `grid_utilisation_hours`.
+- *consumption* (`consumption_eur_per_mwh`): the Industriestrompreis and the
+  Strompreiskompensation, negative because they are subsidies; only the larger
+  of the two is taken. They are paid on the electricity the plant's processes
+  drew, own renewables included and battery and line losses not
+  (`el_users_gwh`), so a RES-only national run gets them too. They are part of
+  the optimisation, and reported as the cost leaf `cost_consumption_charges`
+  (and `cost_destination_consumption_charges` for the furnace of an export
+  route).
+- *building the connection* (`connection_capex_eur_per_mw`,
+  `connection_capex_eur`): the Netzanschlusskosten and the Baukostenzuschuss,
+  annualised over `grid.connection_financing_period` at the side's WACC. The
+  part per MW replaces `grid.connection_capex_eur_per_mw`; the fixed sum is
+  a constant, as every grid run builds a connection. Both are in the cost leaf
+  `cost_grid_connection_capex`.
+
+Which rows bill the plant is the workbook's `consumer` column: a row names the
+consumer it applies to (DEU: `iron_steel` or `standard`), or none for every
+one. A national run is charged as `iron_steel` (config
+`electricity_charges.consumer`), and the report's `electricity_consumer` says
+which a run was. To price the same plant as a standard consumer, run it as
+one, in a checkout of its own as the results go to the same paths:
+
+    python -m snakemake <target> --config electricity_charges='{consumer: standard}'
 
 `el_reduction_mwh_per_t_steel` is the electricity that turned ore into iron
 over the year, per tonne of steel produced, and `cost_electricity_reduction_eur_per_t_steel`
