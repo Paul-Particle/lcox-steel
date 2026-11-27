@@ -1,0 +1,59 @@
+"""One area's charges parquet for one period: what a national run reads about its electricity.
+
+resources/electricity_charges/{area}_{start_date}_{end_date}.parquet holds,
+for the consumer the config names (`electricity_charges.consumer`):
+
+* the column `fee_per_mwh`: the €/MWh charged on every MWh imported over the
+  grid, on top of the market price, hour by hour;
+* everything else as JSON in the Arrow schema metadata: the grid regimes the
+  solve chooses between, the charges on consumption, the connection costs, and
+  where they came from (see scripts/grid/_tariff.py, `charges_frame`).
+
+An area without a workbook gets a file all the same, with a zero fee and no
+regimes: a national run there is charged as a proxy run is, on the
+assumptions' `grid` block, and pays nothing on consumption.
+"""
+
+import logging
+from pathlib import Path
+
+import pandas as pd
+import yaml
+
+if "snakemake" not in globals():
+    from common._stubs import snakemake
+
+from common._logging import configure_logging
+from scripts.grid import _tariff
+
+configure_logging(snakemake)
+log = logging.getLogger(__name__)
+
+
+def main() -> None:
+    area = snakemake.wildcards.area
+    consumer = snakemake.params.consumer
+    charges = _tariff.for_consumer(
+        yaml.safe_load(Path(snakemake.input.charges).read_text(encoding="utf-8")), consumer
+    )
+    # Hourly from the first hour of the start date to the last of the end date,
+    # as the market and capacity-factor series run.
+    start = pd.Timestamp(snakemake.wildcards.start_date)
+    end = pd.Timestamp(snakemake.wildcards.end_date) + pd.Timedelta(hours=23)
+    index = pd.date_range(start, end, freq="h")
+
+    table, metadata = _tariff.charges_frame(charges, index)
+    hourly = metadata["hourly_fee"]
+    log.info(f"{area}/{consumer}: {hourly['eur_per_mwh']} EUR/MWh on every imported MWh "
+             f"({', '.join(hourly['components']) or 'none'}), {len(index)} hours, from {charges['source']}")
+    for regime in metadata["grid"]["regimes"] or []:
+        log.info(f"  {regime['name']}: {regime['capacity_eur_per_mw_per_year']} EUR/MW/yr, "
+                 f"{regime['energy_eur_per_mwh']} EUR/MWh on top, {regime['fixed_eur_per_year']} EUR/yr")
+
+    out = Path(snakemake.output[0])
+    out.parent.mkdir(parents=True, exist_ok=True)
+    _tariff.write_charges_parquet(out, table, metadata)
+
+
+if __name__ == "__main__":
+    main()
