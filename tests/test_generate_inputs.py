@@ -182,6 +182,20 @@ def test_unknown_or_contradicting_terms_stop_the_build():
     assert "national-average on the grid of an area that runs per zone" in message
 
 
+
+def test_every_line_of_a_run_carries_how_its_electricity_is_charged():
+    """`proxy` where the workbook row leaves the column empty or has none, `national`
+    where it says so, on every series line of the run; any other word stops the build."""
+    scenarios, _ = build_from_rows({
+        "unset": {},
+        "empty": {"electricity_charges": None},
+        "national": {"electricity_charges": "national"},
+    })
+    charges = scenarios.groupby("scenario")["electricity_charges"].unique().map(list).to_dict()
+    assert charges == {"unset": ["proxy"], "empty": ["proxy"], "national": ["national"]}
+    with pytest.raises(ValueError, match="unknown electricity_charges 'nationl'"):
+        build_from_rows({"typo": {"electricity_charges": "nationl"}})
+
 @pytest.fixture
 def outputs_in_tmp(tmp_path, monkeypatch):
     """Run the generator on the real workbook, writing into tmp_path instead of config/."""
