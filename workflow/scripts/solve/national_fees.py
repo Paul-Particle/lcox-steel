@@ -1,0 +1,423 @@
+"""A national run's electricity charges, in the optimisation.
+
+A run whose scenario table says `electricity_charges: national` reads one
+charges parquet per area it draws electricity in (scripts/grid/
+build_national_charges.py): the origin's and, on an export, the destination's.
+This module puts what they charge into the network and its optimisation:
+
+* **The grid connections** ("meters": the origin's `grid_import` and, on an
+  export, the destination's `destination_supply`), each billed on its own
+  area's tariff. A tariff is cut into regimes, each a linear bill that holds
+  in a band of utilisation hours and annual energy (scripts/grid/_tariff.py).
+  The run is solved once per combination of the meters' regimes, each an LP
+  with that regime's rates on the meter and its band as linear constraints,
+  and the cheapest is kept (`solve_cheapest`). DEU has five regimes, so a
+  domestic DEU grid run solves five times, and an export with DEU at both
+  ends twenty-five.
+* **The charges on consumption** (DEU: the Strompreiskompensation): a €/MWh,
+  negative where a subsidy, on every MWh the plant's processes draw, from the
+  grid or from its own renewables (see `add_consumption_charges`). It applies
+  to RES-only national runs as well, which have no connection and solve once.
+
+An area without a workbook leaves its meter on the assumptions' `grid` fees, as
+a proxy run, and charges nothing on consumption.
+
+One solve per regime rather than one MILP that picks the regime with binary
+variables: on a full year of hourly snapshots HiGHS took over 50 minutes on
+the MILP without proving its optimum, against about 7 minutes for one LP.
+
+Every solve is an LP, so the kept network has dual values (shadow prices) as
+any run does, those of its regime's LP.
+
+What no network cost carries is in `n.meta["national_charges"]` for the report
+(`record`): each meter's regime and bill, with its fixed €/yr and the
+connection's fixed one-off sum, and each side's charge on consumption.
+"""
+
+from __future__ import annotations
+
+import itertools
+import logging
+import math
+from collections.abc import Callable
+from dataclasses import dataclass
+from pathlib import Path
+
+import pandas as pd
+import pypsa
+import xarray as xr
+
+from scripts.grid import _tariff
+from scripts.solve._helpers_solve import annuity_factor, electricity_draw_ports
+
+log = logging.getLogger(__name__)
+
+# The meters, by the generator build_network adds for each.
+GRID_IMPORT = "grid_import"
+DESTINATION_SUPPLY = "destination_supply"
+
+
+@dataclass
+class Area:
+    """One area's charges as a national run reads them from its charges parquet."""
+
+    area: str
+    charges: dict  # the parquet's metadata: grid regimes, consumption, connection
+    fee: pd.Series  # €/MWh on every imported MWh, hourly
+
+    @property
+    def regimes(self) -> list[dict] | None:
+        return (self.charges.get("grid") or {}).get("regimes")
+
+    @property
+    def consumption_eur_per_mwh(self) -> float:
+        return float((self.charges.get("consumption") or {}).get("eur_per_mwh") or 0.0)
+
+
+@dataclass
+class Meter:
+    """One grid connection of the run, billed on its area's tariff."""
+
+    name: str  # the generator: GRID_IMPORT or DESTINATION_SUPPLY
+    area: Area
+    price: pd.Series  # the market's €/MWh, hourly
+    wacc: float
+
+    @property
+    def from_workbook(self) -> bool:
+        return bool(self.area.regimes)
+
+
+def read_areas(paths: list) -> dict[str, Area]:
+    """Each area's charges, by area, from the run's charges parquets."""
+    areas = {}
+    for raw in paths:
+        fee, charges = _tariff.read_charges_parquet(Path(raw))
+        areas[charges["area"]] = Area(charges["area"], charges, fee)
+    return areas
+
+
+def _bound(value, default: float) -> float:
+    """A regime's bound from the metadata, where an open one is null: `default` then."""
+    return default if value is None else float(value)
+
+
+def connection_annuity(grid_cfg: dict, wacc: float) -> float:
+    return annuity_factor(wacc, grid_cfg["connection_financing_period"])
+
+
+def lump_sum_eur_per_year(meter: Meter, grid_cfg: dict) -> float:
+    """The connection's fixed one-off cost, annualised.
+
+    Owed for building a connection at all, whatever its size. Every regime holds
+    from 1 GWh of import a year (scripts/grid/_tariff.py), so a grid run of a
+    workbook area always builds one, and the sum is a constant of every solve.
+    """
+    return connection_annuity(grid_cfg, meter.wacc) * float(meter.area.charges["connection"]["capex_eur"])
+
+
+def candidates(meters: list[Meter]) -> list[dict[str, dict]]:
+    """Every combination of one regime per workbook meter, as {meter: regime}.
+
+    A domestic DEU run has one meter and 5 combinations; an export from an area
+    without a workbook to DEU, 5; one with DEU at both ends, 25. A run with no
+    workbook meter (RES-only, or no workbook in its areas) has one, empty.
+    """
+    choosing = [meter for meter in meters if meter.from_workbook]
+    return [dict(zip((meter.name for meter in choosing), combo))
+            for combo in itertools.product(*(meter.area.regimes for meter in choosing))]
+
+
+def apply_regime(n: pypsa.Network, meter: Meter, regime: dict, grid_cfg: dict) -> None:
+    """Price the meter under one regime, in place of the assumptions' `grid` fees.
+
+    `capital_cost` per MW of the connection a year: its annualised capex per MW
+    from the workbook plus the regime's capacity charge. `marginal_cost` per MWh
+    imported: the market price, the hourly fee column (what every regime charges
+    alike) and the regime's own energy rate on top.
+    """
+    fee = meter.area.fee.reindex(n.snapshots)
+    if fee.isna().any():
+        raise ValueError(f"{meter.area.area}'s charges parquet misses {int(fee.isna().sum())} of the "
+                         f"run's hours; it covers a different period")
+    n.generators.at[meter.name, "capital_cost"] = (
+        connection_annuity(grid_cfg, meter.wacc) * float(meter.area.charges["connection"]["capex_eur_per_mw"])
+        + float(regime["capacity_eur_per_mw_per_year"])
+    )
+    n.generators_t.marginal_cost[meter.name] = meter.price + fee + float(regime["energy_eur_per_mwh"])
+
+
+def _weights(n: pypsa.Network) -> xr.DataArray:
+    """The objective weightings, which build_network sets so the window counts as one average year."""
+    return xr.DataArray(n.snapshot_weightings["objective"].values, coords={"snapshot": n.snapshots},
+                        dims="snapshot")
+
+
+def add_regime_bounds(n: pypsa.Network, meter_name: str, regime: dict) -> None:
+    """Keep the meter's (h, E) inside the regime's band. Call from extra_functionality.
+
+    E is the meter's import over one average year, weighted as the objective is,
+    as the tariff's bands are per year. h = E / p_nom is a ratio of two
+    variables, so its bounds go in multiplied out (E ≥ h_min · p_nom,
+    E ≤ h_max · p_nom), which keeps them linear. An open bound adds nothing.
+    """
+    h_min, h_max = _bound(regime["h_min"], 0.0), _bound(regime["h_max"], math.inf)
+    e_min, e_max = _bound(regime["e_min_mwh"], 0.0), _bound(regime["e_max_mwh"], math.inf)
+    model = n.model
+    energy = (model.variables["Generator-p"].sel(name=meter_name) * _weights(n)).sum("snapshot")
+    p_nom = model.variables["Generator-p_nom"].sel(name=meter_name)
+    tag = f"{meter_name}_tariff"
+    if h_min > 0.0:
+        model.add_constraints(energy - h_min * p_nom >= 0, name=f"{tag}_h_min")
+    if h_max < math.inf:
+        model.add_constraints(energy - h_max * p_nom <= 0, name=f"{tag}_h_max")
+    if e_min > 0.0:
+        model.add_constraints(energy >= e_min, name=f"{tag}_e_min")
+    if e_max < math.inf:
+        model.add_constraints(energy <= e_max, name=f"{tag}_e_max")
+
+
+def consumption_rates(n: pypsa.Network, areas: dict[str, Area], origin: str, destination: str) -> dict[str, float]:
+    """The €/MWh charged on consumption, by the bus a draw is on.
+
+    A draw on the destination's electricity bus (an export's furnace) is charged
+    at the destination's rate, every other draw at the origin's.
+    """
+    destination_bus = (n.generators.at[DESTINATION_SUPPLY, "bus"]
+                       if DESTINATION_SUPPLY in n.generators.index else None)
+    rates = {}
+    for _, _, bus in electricity_draw_ports(n):
+        area = destination if bus == destination_bus else origin
+        rates[bus] = areas[area].consumption_eur_per_mwh if area in areas else 0.0
+    return rates
+
+
+def add_consumption_charges(n: pypsa.Network, rates: dict[str, float]) -> None:
+    """Charge every MWh the plant's processes draw at its bus's rate. Call from extra_functionality.
+
+    The draws are `electricity_draw_ports`: on bus0 the link's flow, on the
+    other ports -efficiency · flow. The battery and the lines are not among
+    them, so storing energy and losing it earns no subsidy, and with the
+    steel output fixed the processes draw no more than it takes.
+    """
+    # € per MW of each link's flow (p0) and hour: a link drawing on two ports
+    # (the H2 shaft's auxiliaries and its preheat) adds both.
+    per_link: dict[str, float] = {}
+    for link, port, bus in electricity_draw_ports(n):
+        per_flow = 1.0 if port == 0 else -float(n.links.at[link, f"efficiency{port}"])
+        per_link[link] = per_link.get(link, 0.0) + rates.get(bus, 0.0) * per_flow
+    per_link = {link: rate for link, rate in per_link.items() if rate != 0.0}
+    if not per_link:
+        return
+    # One term over all the drawing links at once, so no link's own name is
+    # left on it as a coordinate the others do not share.
+    rate = xr.DataArray(list(per_link.values()), coords={"name": list(per_link)}, dims="name")
+    flow = n.model.variables["Link-p"].sel(name=list(per_link))
+    model = n.model
+    model.add_objective(model.objective.expression + (flow * rate * _weights(n)).sum(), overwrite=True)
+
+
+def _constant_eur_per_year(combo: dict[str, dict], meters: list[Meter], grid_cfg: dict) -> float:
+    """What a combination of regimes costs a year that no LP decision moves: each
+    meter's regime's fixed €/yr (metering, the tier offsets) and the connection's
+    fixed one-off sum. Constants within one solve, so left out of it and added for
+    the comparison between solves, which they can decide."""
+    by_name = {meter.name: meter for meter in meters}
+    return sum(float(regime["fixed_eur_per_year"]) + lump_sum_eur_per_year(by_name[name], grid_cfg)
+               for name, regime in combo.items())
+
+
+def _label(combo: dict[str, dict]) -> str:
+    return ", ".join(f"{meter}={regime['name']}" for meter, regime in combo.items()) or "no grid tariff"
+
+
+def solve_cheapest(n: pypsa.Network, run: str, meters: list[Meter], grid_cfg: dict,
+                   solve: Callable[[pypsa.Network, Callable], tuple[str, str]],
+                   extra_functionality: Callable) -> tuple[pypsa.Network, dict[str, dict], list[dict]]:
+    """Solve once per combination of the meters' regimes and keep the cheapest.
+
+    `solve(n, extra_functionality)` optimises n and returns PyPSA's (status,
+    condition); `extra_functionality(n, snapshots)` adds what every solve shares
+    (the battery's inverter, the charges on consumption), and each regime's
+    band is added beside it. Cheapest is the objective plus each combination's
+    constants (`_constant_eur_per_year`).
+
+    Returns the cheapest solved network, which is n itself or a copy of it,
+    the combination it was solved under, and every combination tried with its
+    cost, for n.meta.
+    """
+    combos = candidates(meters)
+    by_name = {meter.name: meter for meter in meters}
+    tried, best_n, best = [], None, None
+    for position, combo in enumerate(combos):
+        for name, regime in combo.items():
+            apply_regime(n, by_name[name], regime, grid_cfg)
+
+        def extra(n: pypsa.Network, snapshots, combo=combo) -> None:
+            extra_functionality(n, snapshots)
+            for name, regime in combo.items():
+                add_regime_bounds(n, name, regime)
+
+        status, condition = solve(n, extra)
+        # A regime's bounds are hard constraints on top of the plant's fixed
+        # steel output, and a band can be impossible for it: one that holds only
+        # up to some GWh a year a grid-only plant must exceed. That says the
+        # regime does not apply, not that the model is broken, so the next is
+        # tried. DEU's bands have no upper energy bound and lower ones a plant
+        # can always meet, if dearly, so none of them ends here.
+        if condition in ("infeasible", "infeasible_or_unbounded") and combo:
+            log.info(f"{run}: {_label(combo)} leaves no feasible plant ({condition})")
+            tried.append({"regimes": _label(combo), "total_eur_per_year": None})
+            continue
+        # Anything short of an optimum exports zero capacities that read as the cheapest run.
+        if condition != "optimal":
+            raise RuntimeError(f"{run}: the solver ended with status {status!r}, condition {condition!r}")
+        total = float(n.objective) + _constant_eur_per_year(combo, meters, grid_cfg)
+        if len(combos) > 1:
+            log.info(f"{run}: {_label(combo)} costs {total:,.0f} EUR/yr")
+        tried.append({"regimes": _label(combo), "total_eur_per_year": total})
+        if best is None or total < best[1]:
+            best = (combo, total)
+            # Every solve overwrites the results in n, so the cheapest network so
+            # far is kept as a copy, replaced when a cheaper one comes along: at
+            # most two networks in memory, and no solve repeated to get the
+            # winner back. The last combination needs no copy, as nothing solves
+            # after it. PyPSA copies a solved network only without its solver
+            # model, which the next solve builds anew anyway.
+            if position == len(combos) - 1:
+                best_n = n
+            else:
+                n.model.solver_model = None
+                best_n = n.copy()
+
+    # If no regime fits, the tariff's bands leave the plant nowhere to be, and a
+    # result that looks normal would hide it.
+    if best is None:
+        raise RuntimeError(f"{run}: no combination of grid tariff regimes leaves a feasible plant")
+    if len(combos) > 1:
+        log.info(f"{run}: cheapest of {len(combos)} regime combinations is {_label(best[0])}")
+    return best_n, best[0], tried
+
+
+def _annual_energy_mwh(n: pypsa.Network, generator: str) -> float:
+    return float((n.generators_t.p[generator] * n.snapshot_weightings["objective"]).sum())
+
+
+def _meter_outcome(n: pypsa.Network, meter: Meter, regime: dict, grid_cfg: dict) -> dict:
+    """What the meter's grid bill and its connection came to, for n.meta and the report."""
+    charges = meter.area.charges
+    groups = charges.get("component_groups") or {}
+    energy = _annual_energy_mwh(n, meter.name)
+    p_nom = float(n.generators.at[meter.name, "p_nom_opt"])
+    peak = float(n.generators_t.p[meter.name].max())
+    hourly = charges["hourly_fee"]
+    # The bill line by line, each component at its own rates: the hourly fee's
+    # components on every imported MWh, then the regime's. The lines add up to
+    # the bill.
+    lines = [{"component": name, "group": groups.get(name), "eur_per_year": float(rate) * energy}
+             for name, rate in hourly["components"].items()]
+    for name, parts in regime["components"].items():
+        lines.append({"component": name, "group": groups.get(name),
+                      "eur_per_year": (parts.get("capacity_eur_per_mw_per_year", 0.0) * p_nom
+                                       + parts.get("energy_eur_per_mwh", 0.0) * energy
+                                       + parts.get("fixed_eur_per_year", 0.0))})
+    connection = charges["connection"]
+    annuity = connection_annuity(grid_cfg, meter.wacc)
+    return {
+        "area": meter.area.area,
+        "source": charges["source"],
+        "consumer": charges.get("consumer"),
+        "regime": regime["name"],
+        "h_min": regime["h_min"], "h_max": regime["h_max"],
+        "e_min_mwh": regime["e_min_mwh"], "e_max_mwh": regime["e_max_mwh"],
+        "capacity_eur_per_mw_per_year": float(regime["capacity_eur_per_mw_per_year"]),
+        # The regime's own rate and the hourly fee's mean, which together are the
+        # energy charge on top of the market price.
+        "energy_eur_per_mwh": float(regime["energy_eur_per_mwh"]),
+        "hourly_fee_eur_per_mwh": float(hourly["eur_per_mwh"]),
+        "fixed_eur_per_year": float(regime["fixed_eur_per_year"]),
+        "p_nom_mw": p_nom,
+        "peak_mw": peak,
+        "energy_mwh_per_year": energy,
+        "utilisation_hours": energy / p_nom if p_nom > 0 else None,
+        "charges": lines,
+        "bill_eur_per_year": sum(line["eur_per_year"] for line in lines),
+        "connection": {
+            "capex_eur_per_mw": float(connection["capex_eur_per_mw"]),
+            "capex_eur": float(connection["capex_eur"]),
+            "annuity_factor": annuity,
+            "capex_eur_per_year": annuity * float(connection["capex_eur_per_mw"]) * p_nom,
+            "lump_sum_eur_per_year": lump_sum_eur_per_year(meter, grid_cfg),
+            "charges": [{"component": name, "group": groups.get(name),
+                         "eur_per_year": annuity * (float(parts.get("capex_eur_per_mw", 0.0)) * p_nom
+                                                    + float(parts.get("capex_eur", 0.0)))}
+                        for name, parts in connection["components"].items()],
+        },
+    }
+
+
+def _consumption_outcome(n: pypsa.Network, rates: dict[str, float], areas: dict[str, Area],
+                         area: str | None, buses: set[str]) -> dict:
+    """What one side's consumption was charged, for n.meta and the report."""
+    weights = n.snapshot_weightings["objective"]
+    mwh = 0.0
+    for link, port, bus in electricity_draw_ports(n):
+        if bus in buses:
+            mwh += float((n.links_t[f"p{port}"][link] * weights).sum())
+    rate = rates.get(next(iter(buses)), 0.0) if buses else 0.0
+    components = (areas[area].charges.get("consumption") or {}).get("components", {}) if area in areas else {}
+    return {"area": area, "eur_per_mwh": rate, "components": components,
+            "consumption_mwh_per_year": mwh, "eur_per_year": rate * mwh}
+
+
+def record(n: pypsa.Network, meters: list[Meter], combo: dict[str, dict], tried: list[dict],
+           grid_cfg: dict, areas: dict[str, Area], origin: str, destination: str,
+           rates: dict[str, float]) -> dict:
+    """What the kept solve was charged, for n.meta["national_charges"] and the report.
+
+    The kept network is priced at its regimes' rates already (`apply_regime`),
+    so its own costs are what its LP minimised. What no network cost carries is
+    here: each meter's bill with its regime's fixed €/yr and the connection's
+    fixed sum, and each side's charge on consumption, which was in the LP's
+    objective.
+    """
+    by_name = {meter.name: meter for meter in meters}
+    outcome = {"meters": {}, "consumption": {}, "candidates": tried}
+    for name, regime in combo.items():
+        meter = by_name[name]
+        bill = _meter_outcome(n, meter, regime, grid_cfg)
+        log.info(f"{name} ({meter.area.area}): regime {bill['regime']}, {bill['p_nom_mw']:,.1f} MW, "
+                 f"{bill['energy_mwh_per_year']:,.0f} MWh/yr, bill {bill['bill_eur_per_year']:,.0f} EUR/yr")
+        # Every MW of p_nom is charged, so the optimum normally builds exactly its
+        # highest hourly import and h = E / p_nom is the real utilisation. A regime
+        # with an upper h bound can instead be met by building more connection than
+        # the plant ever draws: h falls on paper and the cheaper low-h band applies,
+        # which a real bill, on the measured peak, would not allow. Flagged, not
+        # forbidden: for DEU the extra MW pay connection capex and a Leistungspreis.
+        if bill["p_nom_mw"] > bill["peak_mw"] * (1 + 1e-3) + 1e-3:
+            log.warning(f"{name} is built at {bill['p_nom_mw']:.1f} MW but imports at most "
+                        f"{bill['peak_mw']:.1f} MW, so regime {bill['regime']} rests on a peak the plant never draws")
+        outcome["meters"][name] = bill
+
+    destination_bus = (n.generators.at[DESTINATION_SUPPLY, "bus"]
+                       if DESTINATION_SUPPLY in n.generators.index else None)
+    draw_buses = {bus for _, _, bus in electricity_draw_ports(n)}
+    outcome["consumption"]["origin"] = _consumption_outcome(
+        n, rates, areas, origin, draw_buses - {destination_bus})
+    if destination_bus is not None:
+        outcome["consumption"]["destination"] = _consumption_outcome(
+            n, rates, areas, destination, draw_buses & {destination_bus})
+    for side, entry in outcome["consumption"].items():
+        if entry["eur_per_mwh"]:
+            log.info(f"consumption ({side}, {entry['area']}): {entry['consumption_mwh_per_year']:,.0f} MWh/yr "
+                     f"at {entry['eur_per_mwh']} EUR/MWh = {entry['eur_per_year']:,.0f} EUR/yr")
+    return outcome
+
+
+def outside_network_costs_eur_per_year(outcome: dict) -> float:
+    """What the run was charged that no network cost carries: each meter's fixed
+    €/yr and connection lump sum, and the charges on consumption."""
+    meters = sum(bill["fixed_eur_per_year"] + bill["connection"]["lump_sum_eur_per_year"]
+                 for bill in outcome["meters"].values())
+    consumption = sum(entry["eur_per_year"] for entry in outcome["consumption"].values())
+    return meters + consumption

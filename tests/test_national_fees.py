@@ -1,0 +1,166 @@
+"""A national run's electricity charges in the optimisation (scripts/solve/national_fees.py).
+
+On small synthetic networks with the synthetic German tariff of
+test_electricity_charges, so no workbook and no download is needed. What
+matters: the regime kept is the cheapest solve, and bills what the tariff says
+for the plant it built; the solved network's costs plus what the meta records
+come to that cost, and so to the report's total; the charge on consumption
+reaches RES-only runs and counts the MWh the report's electricity rows count.
+"""
+
+import numpy as np
+import pandas as pd
+import pytest
+import yaml
+
+from conftest import REPO_ROOT
+from scripts.grid import _tariff
+from scripts.solve import national_fees
+from scripts.solve.build_network import build_network
+from scripts.solve.solve_network import _tie_battery_inverter
+from scripts.viz.compile_report import extract_summary
+from test_electricity_charges import GERMAN, _german_bill
+
+# As solve_network sets it: xarray, under PyPSA's optimise, cannot index pandas 3's Arrow strings.
+pd.options.mode.string_storage = "python"
+TEMPLATE = yaml.safe_load((REPO_ROOT / "config" / ".template.yaml").read_text())
+INDEX = pd.date_range("2025-03-01", periods=48, freq="h")
+PRICE = pd.Series(np.where(INDEX.hour < 12, 30.0, 120.0), index=INDEX)
+SOLVER = {"output_flag": False}
+
+
+def _area(name="DEU", consumer="iron_steel") -> national_fees.Area:
+    """The synthetic German tariff as a charges parquet would hold it."""
+    charges = {"area": name, "source": "test", "consumer": consumer, "component_groups": {},
+               **_tariff._consumer_charges(GERMAN, consumer, "test")}
+    table, metadata = _tariff.charges_frame(charges, INDEX)
+    return national_fees.Area(name, metadata, table[_tariff.FEE_COLUMN])
+
+
+def _solve(route="h2-dri-eaf", cf=None, price=PRICE, destination_price=None):
+    """Build a run, charge it as national in DEU at both ends, and solve it as solve_network does."""
+    legs = {"sea": 17_965} if route.endswith("-export") else None
+    n = build_network(route, TEMPLATE, cf if cf is not None else pd.DataFrame(index=INDEX),
+                      price_series=price, transport_legs=legs, destination_price=destination_price)
+    grid_cfg = TEMPLATE["grid"]
+    areas = {"DEU": _area()}
+    wacc = TEMPLATE["finance"]["origin_wacc"]
+    meters = [national_fees.Meter(name, areas["DEU"], series, wacc)
+              for name, series in (("grid_import", price), ("destination_supply", destination_price))
+              if name in n.generators.index]
+    rates = national_fees.consumption_rates(n, areas, "DEU", "DEU")
+
+    def extra(n, snapshots):
+        _tie_battery_inverter(n, snapshots)
+        national_fees.add_consumption_charges(n, rates)
+
+    def solve(n, extra_functionality):
+        return n.optimize(solver_name="highs", solver_options=SOLVER, extra_functionality=extra_functionality)
+
+    n, combo, tried = national_fees.solve_cheapest(n, "test", meters, grid_cfg, solve, extra)
+    outcome = national_fees.record(n, meters, combo, tried, grid_cfg, areas, "DEU", "DEU", rates)
+    n.meta["electricity_charges"] = "national"
+    n.meta["national_charges"] = outcome
+    return n, outcome
+
+
+def _network_costs(n) -> float:
+    """What the solved network's own costs come to a year: capital on what was
+    built, marginal on what ran, weighted as the objective is."""
+    weights = n.snapshot_weightings["objective"]
+    total = 0.0
+    for component, size, flow in (("generators", "p_nom", "p"), ("links", "p_nom", "p0"),
+                                  ("stores", "e_nom", "p")):
+        static, dynamic = getattr(n, component), getattr(n, f"{component}_t")
+        built = static[f"{size}_extendable"]
+        total += float((static.capital_cost * static[f"{size}_opt"])[built].sum())
+        for name in static.index:
+            rate = (dynamic.marginal_cost[name] if name in dynamic.marginal_cost
+                    else static.at[name, "marginal_cost"])
+            total += float((dynamic[flow][name] * rate * weights).sum())
+    return total
+
+
+def test_the_charges_parquet_moves_only_what_every_regime_charges_alike():
+    """The surcharges above the first GWh are the same in every regime, so they
+    are the hourly fee; the Arbeitspreis differs and stays in the regimes. A
+    regime's rate on top of the fee is what it charged before the split."""
+    charges = {"area": "DEU", "source": "test", **_tariff._consumer_charges(GERMAN, "iron_steel", "test")}
+    table, metadata = _tariff.charges_frame(charges, INDEX)
+    assert np.allclose(table[_tariff.FEE_COLUMN], 0.669 + 0.25)
+    assert metadata["hourly_fee"]["components"] == {"kwkg_surcharge": 0.669, "s19_surcharge": 0.25}
+    for before, after in zip(charges["grid"]["regimes"], metadata["grid"]["regimes"]):
+        assert after["energy_eur_per_mwh"] + 0.669 + 0.25 == pytest.approx(before["energy_eur_per_mwh"])
+        assert after["fixed_eur_per_year"] == before["fixed_eur_per_year"]
+        assert "energy_eur_per_mwh" not in after["components"].get("kwkg_surcharge", {})
+
+
+def _kept_total(outcome) -> float:
+    return min(entry["total_eur_per_year"] for entry in outcome["candidates"]
+               if entry["total_eur_per_year"] is not None)
+
+
+def test_every_regime_is_solved_and_the_cheapest_kept():
+    n, outcome = _solve()
+    assert len(outcome["candidates"]) == len(_area().regimes) == 5
+    kept = min(outcome["candidates"], key=lambda entry: entry["total_eur_per_year"])
+    assert kept["regimes"] == f"grid_import={outcome['meters']['grid_import']['regime']}"
+
+
+def test_the_kept_regime_bills_what_the_tariff_says_for_the_plant_it_built():
+    """A cheaper regime that also fit the plant would have been the cheaper
+    solve, so the kept one bills the tariff's own amount for its MW and MWh."""
+    _, outcome = _solve()
+    bill = outcome["meters"]["grid_import"]
+    assert bill["bill_eur_per_year"] == pytest.approx(_german_bill(bill["p_nom_mw"], bill["energy_mwh_per_year"]))
+    assert bill["bill_eur_per_year"] == pytest.approx(sum(line["eur_per_year"] for line in bill["charges"]))
+
+
+def test_the_network_costs_and_what_the_meta_records_come_to_the_kept_cost():
+    """The kept network is priced at its regime's rates, so its own costs are
+    what its LP minimised; the fixed €/yr, the lump sum and the charge on
+    consumption are in the meta."""
+    n, outcome = _solve()
+    outside = national_fees.outside_network_costs_eur_per_year(outcome)
+    assert _network_costs(n) + outside == pytest.approx(_kept_total(outcome), rel=1e-9)
+    assert outcome["meters"]["grid_import"]["connection"]["lump_sum_eur_per_year"] > 0
+
+
+def test_the_report_totals_what_the_solve_minimised():
+    n, _ = _solve()
+    run = {"run": "DEU", "origin": "DEU", "destination": "DEU", "route": "h2-dri-eaf",
+           "start_date": "20250301", "end_date": "20250302"}
+    summary = extract_summary(n, "national", run, TEMPLATE)
+    assert summary["total_annual_cost_meur"] * 1e6 == pytest.approx(_kept_total(n.meta["national_charges"]), rel=1e-9)
+    assert summary["electricity_charges"] == "national"
+    assert summary["grid_tariff_regime"] == n.meta["national_charges"]["meters"]["grid_import"]["regime"]
+    consumption = n.meta["national_charges"]["consumption"]["origin"]
+    assert summary["cost_consumption_charges_meur"] * 1e6 == pytest.approx(consumption["eur_per_year"])
+    assert consumption["eur_per_year"] < 0
+
+
+def test_a_res_only_run_is_charged_on_what_its_processes_draw():
+    """No connection, but the subsidy on consumption all the same, on the MWh the
+    report counts as drawn."""
+    cf = pd.DataFrame({"solar": np.clip(np.sin((INDEX.hour - 6) / 12 * np.pi), 0, None),
+                       "wind-onshore": 0.4 + 0.2 * np.cos(INDEX.hour / 24 * 2 * np.pi)}, index=INDEX)
+    n, outcome = _solve(cf=cf, price=None)
+    assert "grid_import" not in n.generators.index and not outcome["meters"]
+    consumption = outcome["consumption"]["origin"]
+    assert consumption["eur_per_mwh"] == pytest.approx(-30.79)
+    run = {"run": "DEU", "origin": "DEU", "destination": "DEU", "route": "h2-dri-eaf",
+           "start_date": "20250301", "end_date": "20250302"}
+    summary = extract_summary(n, "res-only", run, TEMPLATE)
+    assert consumption["consumption_mwh_per_year"] == pytest.approx(summary["el_users_gwh"] * 1e3, rel=1e-6)
+    assert _network_costs(n) + consumption["eur_per_year"] == pytest.approx(n.objective, rel=1e-9)
+
+
+def test_an_export_bills_each_end_on_its_own_connection():
+    """Every pair of the two ends' regimes is solved: 5 × 5."""
+    n, outcome = _solve(route="moe-eaf-export", destination_price=PRICE * 1.1)
+    assert set(outcome["meters"]) == {"grid_import", "destination_supply"}
+    assert len(outcome["candidates"]) == 25
+    assert outcome["consumption"]["destination"]["consumption_mwh_per_year"] > 0
+    outside = national_fees.outside_network_costs_eur_per_year(outcome)
+    assert _network_costs(n) + outside == pytest.approx(_kept_total(outcome), rel=1e-9)
+
