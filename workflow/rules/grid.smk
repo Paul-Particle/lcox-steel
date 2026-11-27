@@ -26,3 +26,44 @@ rule retrieve_grid_data:
         entsoe_api=2,
     script:
         "../scripts/grid/retrieve_grid_data.py"
+
+
+rule build_electricity_charges:
+    """One area's electricity charges, for every consumer its workbook names.
+
+    Runs because build_national_charges asks for an area's YAML, and again
+    whenever the workbook is saved, which rebuilds every charges parquet and
+    reruns every national solve that reads it.
+    """
+    input:
+        # One workbook per country. An area without one gets a file that leaves
+        # its grid on the config's `grid` fees and charges nothing on consumption.
+        workbook=optional("data/electricity_charges/{area}.xlsx"),
+    output:
+        # Generated and not committed (.gitignore); the workbook is the source.
+        charges="resources/electricity_charges/{area}.yaml",
+    log:
+        "logs/build_electricity_charges/{area}.log",
+    script:
+        "../scripts/grid/build_electricity_charges.py"
+
+
+rule build_national_charges:
+    """One area's charges parquet for a period: what a national run reads.
+
+    The hourly €/MWh on grid imports in the column `fee_per_mwh`, and the grid
+    regimes, the charges on consumption and the connection costs in the
+    parquet's metadata. The base time series stay as they are; a national run
+    reads this file next to them, one per area it draws electricity in.
+    """
+    input:
+        charges="resources/electricity_charges/{area}.yaml",
+    params:
+        # Which of the workbook's consumers the run is charged as.
+        consumer=lookup(dpath="electricity_charges/consumer", within=config),
+    output:
+        "resources/electricity_charges/{area}_{start_date}_{end_date}.parquet",
+    log:
+        "logs/build_national_charges/{area}_{start_date}_{end_date}.log",
+    script:
+        "../scripts/grid/build_national_charges.py"
