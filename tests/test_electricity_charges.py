@@ -20,9 +20,9 @@ NA = float("nan")
 
 
 def _row(component, variable, value, h=(NA, NA), e_min=NA, tier=(NA, NA), consumer=NA,
-         applies_to=NA, params=NA):
+         applies_to=NA, params=NA, offpeak=(NA, NA)):
     return [component, variable, value, _tariff.UNITS[variable], NA, h[0], h[1], e_min,
-            tier[0], tier[1], NA, NA, consumer, applies_to, params]
+            tier[0], tier[1], offpeak[0], offpeak[1], consumer, applies_to, params]
 
 
 def _sheet(*rows):
@@ -232,11 +232,140 @@ def test_a_wrong_unit_is_refused():
         _regimes(sheet)
 
 
-def test_an_off_peak_window_is_not_silently_dropped():
-    sheet = _sheet(_row("arbeitspreis", "fee_eur_per_mwh", 6.9))
-    sheet.loc[0, "offpeak_min"] = 22
-    with pytest.raises(NotImplementedError, match="offpeak_min"):
+def test_an_off_peak_condition_on_a_rate_is_not_silently_dropped():
+    sheet = _sheet(_row("arbeitspreis", "fee_eur_per_mwh", 6.9, offpeak=(0.4, NA)))
+    with pytest.raises(NotImplementedError, match="only multipliers carry one"):
         _regimes(sheet)
+
+
+def test_an_off_peak_share_in_percent_is_refused():
+    """44 where 0.44 was meant would hold for no plant at all."""
+    sheet = _sheet(
+        _row("leistungspreis", "fee_eur_per_mw_per_year", 100.0),
+        _row("anticyclical", "multiplier", 0.26, offpeak=(44, NA), applies_to="leistungspreis"),
+    )
+    with pytest.raises(ValueError, match="between 0 and 1"):
+        _regimes(sheet)
+
+
+# The TURPE reduction's three rows, on stand-in TURPE fees.
+ANTICYCLICAL = _sheet(
+    _row("power_fee", "fee_eur_per_mw_per_year", 1000.0),
+    _row("drawing_electricity", "fee_eur_per_mwh", 4.2),
+    _row("customer_management", "fee_eur_per_year", 11930.88),
+    _row("turpe_reduction", "multiplier", 0.19, h=(7000, NA), e_min=10000,
+         applies_to="power_fee, drawing_electricity, customer_management"),
+    _row("turpe_reduction", "multiplier", 0.26, e_min=10000, offpeak=(0.44, NA),
+         applies_to="power_fee, drawing_electricity, customer_management"),
+    _row("turpe_reduction", "multiplier", 0.24, e_min=500000, offpeak=(0.40, 0.44),
+         applies_to="power_fee, drawing_electricity, customer_management"),
+)
+
+
+def test_a_discount_for_an_off_peak_range_carries_it_into_its_regime():
+    """No base regime has an off-peak bound; each of the anti-cyclical discounts
+    holds in every h band for its own share range, scaling what it names."""
+    regimes = {r.name: r for r in _regimes(ANTICYCLICAL)}
+    assert list(regimes) == ["h0-", "turpe_reduction_h7000-_e10000-",
+                             "turpe_reduction_h0-_e10000-_op0.44-",
+                             "turpe_reduction_h0-_e500000-_op0.4-0.44"]
+    assert (regimes["h0-"].offpeak_min, regimes["h0-"].offpeak_max) == (0.0, math.inf)
+    low = regimes["turpe_reduction_h0-_e500000-_op0.4-0.44"]
+    assert (low.offpeak_min, low.offpeak_max) == (0.4, 0.44)
+    assert low.energy_eur_per_mwh == pytest.approx(0.24 * 4.2)
+    assert low.fixed_eur_per_year == pytest.approx(0.24 * 11930.88)
+    written = regimes["turpe_reduction_h0-_e10000-_op0.44-"].to_dict()
+    assert written["offpeak_min"] == 0.44 and written["offpeak_max"] is None
+
+
+# The FRA workbook's periods sheet: off-peak weekday nights and every weekend
+# and holiday hour, the high season's at half weight, the low season's at full.
+FRENCH_CALENDAR = {
+    "timezone": "Europe/Paris",
+    "holidays": ["2025-01-01", "2025-05-01", "2025-07-14", "2025-12-25", "2026-01-01"],
+    "periods": [
+        {"period": "offpeak_high", "months": [1, 2, 3, 11, 12], "daytypes": ["weekday"],
+         "hour_from": 22, "hour_to": 24, "offpeak_weight": 0.5},
+        {"period": "offpeak_high", "months": [1, 2, 3, 11, 12], "daytypes": ["weekday"],
+         "hour_from": 0, "hour_to": 6, "offpeak_weight": 0.5},
+        {"period": "offpeak_high", "months": [1, 2, 3, 11, 12], "daytypes": ["weekend", "holiday"],
+         "hour_from": 0, "hour_to": 24, "offpeak_weight": 0.5},
+        {"period": "offpeak_low", "months": list(range(4, 11)), "daytypes": ["weekday"],
+         "hour_from": 2, "hour_to": 6, "offpeak_weight": 1.0},
+        {"period": "offpeak_low", "months": list(range(4, 11)), "daytypes": ["weekday"],
+         "hour_from": 12, "hour_to": 16, "offpeak_weight": 1.0},
+        {"period": "offpeak_low", "months": list(range(4, 11)), "daytypes": ["weekend", "holiday"],
+         "hour_from": 0, "hour_to": 24, "offpeak_weight": 1.0},
+        {"period": "day", "months": [1, 2, 3, 11, 12], "daytypes": ["weekday"],
+         "hour_from": 6, "hour_to": 22, "offpeak_weight": 0.0},
+        {"period": "day", "months": list(range(4, 11)), "daytypes": ["weekday"],
+         "hour_from": 0, "hour_to": 2, "offpeak_weight": 0.0},
+        {"period": "day", "months": list(range(4, 11)), "daytypes": ["weekday"],
+         "hour_from": 6, "hour_to": 12, "offpeak_weight": 0.0},
+        {"period": "day", "months": list(range(4, 11)), "daytypes": ["weekday"],
+         "hour_from": 16, "hour_to": 24, "offpeak_weight": 0.0},
+    ],
+}
+
+
+@pytest.mark.parametrize("utc, weight", [
+    ("2025-01-07 21:00", 0.5),  # a Tuesday in January, 22 h in Paris (UTC+1): high-season night
+    ("2025-01-07 20:00", 0.0),  # 21 h in Paris: day
+    ("2025-01-01 12:00", 0.5),  # New Year's Day, a Wednesday: a holiday, off-peak all day
+    ("2025-07-08 00:00", 1.0),  # a Tuesday in July, 2 h in Paris (UTC+2): low-season night
+    ("2025-07-08 11:00", 1.0),  # 13 h in Paris: the low season's afternoon off-peak
+    ("2025-07-08 15:00", 0.0),  # 17 h in Paris: day
+    ("2025-07-12 15:00", 1.0),  # a Saturday in July
+    ("2025-07-14 08:00", 1.0),  # Bastille Day, a Monday
+    ("2025-03-31 22:00", 0.0),  # 0 h on 1 April in Paris: the low season, before its night off-peak
+])
+def test_each_hour_is_weighted_on_the_local_clock(utc, weight):
+    index = pd.date_range("2025-01-01", "2025-12-31 23:00", freq="h")
+    weights = _tariff.offpeak_weights(FRENCH_CALENDAR, index)
+    assert weights[pd.Timestamp(utc)] == weight
+
+
+def test_the_off_peak_share_counts_the_low_seasons_hours_in_full_and_the_high_seasons_by_half():
+    """A plant drawing the same every hour of 2025: about 52 % of the hours are
+    off-peak, but the high season's count half, so its rate is lower, between
+    the 40 % and 44 % of the TURPE reduction's lower step."""
+    index = pd.date_range("2025-01-01", "2025-12-31 23:00", freq="h")
+    weights = _tariff.offpeak_weights(FRENCH_CALENDAR, index)
+    assert 0.40 < weights.mean() < 0.44
+    assert 0.5 < (weights > 0).mean() < 0.55
+
+
+def test_an_hour_in_no_period_or_in_two_is_refused():
+    index = pd.date_range("2025-01-01", periods=48, freq="h")
+    gap = {**FRENCH_CALENDAR, "periods": FRENCH_CALENDAR["periods"][1:]}
+    with pytest.raises(ValueError, match="no period"):
+        _tariff.offpeak_weights(gap, index)
+    overlap = {**FRENCH_CALENDAR, "periods": FRENCH_CALENDAR["periods"] + FRENCH_CALENDAR["periods"][:1]}
+    with pytest.raises(ValueError, match="more than one period"):
+        _tariff.offpeak_weights(overlap, index)
+
+
+def test_a_year_without_holidays_is_refused():
+    """Its holidays would be read as weekdays."""
+    index = pd.date_range("2027-01-01", periods=48, freq="h")
+    with pytest.raises(ValueError, match=r"no holiday in \['2027'\]"):
+        _tariff.offpeak_weights(FRENCH_CALENDAR, index)
+
+
+def test_the_hour_that_spills_into_next_year_needs_no_holidays_of_its_own():
+    """A 2025 run ends at 23 h UTC on 31 December, already 2026 in Paris."""
+    calendar = {**FRENCH_CALENDAR, "holidays": ["2025-01-01"]}
+    index = pd.date_range("2025-12-31", periods=24, freq="h")
+    assert _tariff.offpeak_weights(calendar, index).iloc[-1] == 0.5
+
+
+def test_the_charges_parquet_carries_the_hours_weights():
+    index = pd.date_range("2025-07-08", periods=24, freq="h")
+    charges = {"area": "FRA", "source": "test", "offpeak_calendar": FRENCH_CALENDAR,
+               **_tariff._consumer_charges(ANTICYCLICAL, "iron_steel", "test")}
+    table, _ = _tariff.charges_frame(charges, index)
+    # 2-6 h and 12-16 h in Paris are 0-4 h and 10-14 h UTC in July.
+    assert list(table[_tariff.OFFPEAK_COLUMN]) == [1.0] * 4 + [0.0] * 6 + [1.0] * 4 + [0.0] * 10
 
 
 def test_open_bounds_are_written_as_null():

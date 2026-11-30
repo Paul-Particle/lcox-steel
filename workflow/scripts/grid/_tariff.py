@@ -55,6 +55,18 @@ Where the regimes come from, in the tariff sheet's terms:
   base bands rather than replacing them. A discount may overlap its base band
   because the cheapest regime wins; that is why multipliers above 1 are
   refused.
+* **off-peak share** — a discount may also hold only for a range of the
+  plant's off-peak share, its `offpeak_min`/`offpeak_max` (the French TURPE
+  reduction for anti-cyclical sites: one factor from 44 % off-peak, another
+  from 40 to 44 % with at least 500 GWh). The share is the import in off-peak
+  hours over all the import, each hour counted at its weight in the
+  workbook's `periods` sheet (see read_offpeak_calendar). France counts the
+  low season's off-peak hours (Apr–Oct) in full and the high season's by
+  half: its off-peak rate is (off-peak energy + low-season off-peak energy)
+  / (2 × energy). The share is a ratio of two sums of the same hourly import,
+  so the solve puts its bounds in multiplied out, as linear constraints, as
+  it does h's. The law averages the rate over two of the last three years and
+  rounds it up to the thousandth; here it is the run's own period, unrounded.
 * **shares** — `percent_of` rows, a percentage of the components named in
   `applies_to`, as they stand in each regime after its discount (the French
   CTA: 5 % of the metering, customer management and second-feed fees after
@@ -115,7 +127,12 @@ UNITS = {
 # Columns whose meaning the regimes do not cover yet; FRA and ESP will need them.
 # A workbook may have them, empty: only a row that fills one is refused, so it
 # is not read as if its time window were not there.
-UNSUPPORTED_COLUMNS = ("period", "offpeak_min", "offpeak_max")
+UNSUPPORTED_COLUMNS = ("period",)
+# The off-peak calendar's sheets (see read_offpeak_calendar). The day types a
+# period row may name: a public holiday is a holiday whatever weekday it falls
+# on, any other Saturday or Sunday a weekend, every other day a weekday.
+PERIODS_SHEET, HOLIDAYS_SHEET, SETTINGS_SHEET = "periods", "holidays", "settings"
+DAYTYPES = ("weekday", "weekend", "holiday")
 # The keys the `params` column may hold (see _parse_params).
 KNOWN_PARAMS = ("one_of",)
 
@@ -134,6 +151,9 @@ class Regime:
     h_max: float
     e_min_mwh: float
     e_max_mwh: float
+    # The off-peak share the regime holds for (0–1); open unless a discount sets it.
+    offpeak_min: float = 0.0
+    offpeak_max: float = INF
     capacity_eur_per_mw_per_year: float = 0.0
     energy_eur_per_mwh: float = 0.0
     fixed_eur_per_year: float = 0.0
@@ -170,6 +190,8 @@ class Regime:
             "h_max": _num(self.h_max),
             "e_min_mwh": _num(self.e_min_mwh),
             "e_max_mwh": _num(self.e_max_mwh),
+            "offpeak_min": _num(self.offpeak_min),
+            "offpeak_max": _num(self.offpeak_max),
             "capacity_eur_per_mw_per_year": _num(self.capacity_eur_per_mw_per_year),
             "energy_eur_per_mwh": _num(self.energy_eur_per_mwh),
             "fixed_eur_per_year": _num(self.fixed_eur_per_year),
@@ -222,6 +244,105 @@ def _applies_to(text) -> list[str]:
 def read_workbook(path: Path) -> pd.DataFrame:
     """The tariff sheet, the only one the model reads; the others compute its values."""
     return pd.read_excel(path, sheet_name="tariff").dropna(how="all")
+
+
+def _months(text, source: str) -> list[int]:
+    """The `months` cell as month numbers: "1-3, 11-12" → [1, 2, 3, 11, 12]; empty is every month."""
+    if pd.isna(text) or not str(text).strip():
+        return list(range(1, 13))
+    months = []
+    for item in str(text).split(","):
+        first, _, last = item.strip().partition("-")
+        months += range(int(first), int(last or first) + 1)
+    if not set(months) <= set(range(1, 13)):
+        raise ValueError(f"{source}: months {text!r} name a month outside 1–12")
+    return sorted(set(months))
+
+
+def read_offpeak_calendar(path: Path) -> dict | None:
+    """The workbook's off-peak calendar, or None for a workbook without a `periods` sheet.
+
+    The `periods` sheet cuts every hour of the year into periods, each row one
+    stretch of local clock hours (hour_from ≤ hour < hour_to) on some months and
+    day types, with the weight its import counts at in the off-peak share
+    (`offpeak_weight`; 0 for the hours that are not off-peak). FRA: offpeak_high
+    at 0.5, offpeak_low at 1, day at 0. The `holidays` sheet lists the public
+    holidays, which are their own day type; the `settings` sheet's `timezone`
+    the clock the hours are in.
+    """
+    sheets = pd.read_excel(path, sheet_name=None)
+    if PERIODS_SHEET not in sheets:
+        return None
+    source = str(path)
+    periods = sheets[PERIODS_SHEET].dropna(how="all")
+    settings = sheets.get(SETTINGS_SHEET)
+    timezone = None
+    if settings is not None:
+        found = settings.loc[settings["name"] == "timezone", "value"]
+        timezone = found.iloc[0] if not found.empty else None
+    if not isinstance(timezone, str) or not timezone.strip():
+        raise ValueError(f"{source}: a periods sheet needs the settings sheet's timezone, the clock its hours are in")
+    holidays = sheets.get(HOLIDAYS_SHEET)
+    dates = [] if holidays is None else sorted(
+        pd.to_datetime(holidays["date"].dropna()).dt.strftime("%Y-%m-%d").unique())
+
+    rows = []
+    for row in periods.itertuples():
+        if pd.isna(row.offpeak_weight):
+            raise ValueError(f"{source}: period {row.period!r} has no offpeak_weight (0 for hours that are not off-peak)")
+        daytypes = [name.strip() for name in str(row.daytypes).split("|")]
+        unknown = set(daytypes) - set(DAYTYPES)
+        if unknown:
+            raise ValueError(f"{source}: period {row.period!r} names unknown day types {sorted(unknown)}; known: {DAYTYPES}")
+        hour_from, hour_to = int(row.hour_from), int(row.hour_to)
+        if not 0 <= hour_from < hour_to <= 24:
+            raise ValueError(f"{source}: period {row.period!r} runs from {hour_from} to {hour_to} h, not within 0–24")
+        rows.append({"period": str(row.period), "months": _months(row.months, source), "daytypes": daytypes,
+                     "hour_from": hour_from, "hour_to": hour_to, "offpeak_weight": float(row.offpeak_weight)})
+    return {"timezone": timezone.strip(), "periods": rows, "holidays": dates}
+
+
+def offpeak_weights(calendar: dict, index: pd.DatetimeIndex, source: str = "") -> pd.Series:
+    """The weight each hour of `index` counts at in the off-peak share.
+
+    `index` is the model's: hourly and UTC-naive. Each hour is read on the
+    calendar's local clock (Paris for FRA, with its daylight saving) and must
+    fall in exactly one period row; a gap or an overlap stops the rule rather
+    than count an hour wrong. Every year of the run must have a holiday
+    listed, as every year has some: a year without is a holidays sheet that
+    does not reach it, which would read its holidays as weekdays. The run's
+    years are those of its UTC hours; the hours that spill into the next
+    local year at the run's end (23 h UTC on 31 December is 0 h on 1 January in
+    Paris) are read with that year's holidays where the sheet lists them, and
+    as ordinary days where not.
+    """
+    local = index.tz_localize("UTC").tz_convert(calendar["timezone"])
+    holidays = set(calendar["holidays"])
+    covered = {date[:4] for date in holidays}
+    missing = sorted({str(year) for year in index.year} - covered)
+    if missing:
+        raise ValueError(f"{source}: the holidays sheet lists no holiday in {missing}, "
+                         f"which the run's hours reach; add that year's public holidays")
+    dates = local.strftime("%Y-%m-%d")
+    daytype = pd.Series("weekday", index=index)
+    daytype[local.dayofweek >= 5] = "weekend"
+    daytype[dates.isin(holidays)] = "holiday"
+
+    weight = pd.Series(0.0, index=index)
+    matches = pd.Series(0, index=index)
+    for row in calendar["periods"]:
+        hit = (local.month.isin(row["months"]) & daytype.isin(row["daytypes"]).to_numpy()
+               & (local.hour >= row["hour_from"]) & (local.hour < row["hour_to"]))
+        weight[hit] = row["offpeak_weight"]
+        matches[hit] += 1
+    for count, what in ((0, "no period"), (2, "more than one period")):
+        wrong = matches[matches == count] if count == 0 else matches[matches >= count]
+        if not wrong.empty:
+            first = local[matches.index.get_loc(wrong.index[0])]
+            raise ValueError(f"{source}: {len(wrong)} hours fall in {what} of the periods sheet, "
+                             f"the first {first:%Y-%m-%d %H:%M} local time")
+    weight.index.name = "time"
+    return weight
 
 
 def _select_rows(tariff: pd.DataFrame, consumer: str, source: str) -> pd.DataFrame:
@@ -374,13 +495,31 @@ def build_regimes(rows: pd.DataFrame, source: str) -> list[Regime]:
     # bill; the €/yr rows go into every regime's fixed term; the multipliers add
     # the discount regimes; the shares are added last, on what the others came
     # to. Consumption and connection rows are in none of them: they are not part
-    # of the grid bill (see _consumption, _connection).
+    # of the grid bill (see _consumption, _connection). A sheet without the
+    # off-peak columns holds no off-peak condition.
+    for column in ("offpeak_min", "offpeak_max"):
+        if column not in rows:
+            rows = rows.assign(**{column: math.nan})
+    conditions = ["h_min", "h_max", "e_min_mwh", "tier_from_mwh", "tier_to_mwh", "offpeak_min", "offpeak_max"]
     rates = rows[rows["model_variable"].isin([CAPACITY, ENERGY])]
     fixed_rows = rows[rows["model_variable"] == FIXED]
     multipliers = rows[rows["model_variable"] == MULTIPLIER]
     shares = rows[rows["model_variable"] == PERCENT_OF]
-
-    conditions = ["h_min", "h_max", "e_min_mwh", "tier_from_mwh", "tier_to_mwh"]
+    # A share is a fraction: 44 % is 0.44. A 44 would hold for no plant at all
+    # and its regime would never be solved feasibly, so it stops the rule here.
+    for column in ("offpeak_min", "offpeak_max"):
+        outside = rows[rows[column].notna() & ~rows[column].between(0.0, 1.0)]
+        if not outside.empty:
+            raise ValueError(f"{source}: {column} of {list(outside['component'])} must be a share "
+                             f"between 0 and 1 (0.44 for 44 %)")
+    # Only a discount holds for an off-peak range; a rate that did would cut the
+    # base bands by it, which the regimes do not do yet.
+    conditioned_rates = rates[rates[["offpeak_min", "offpeak_max"]].notna().any(axis=1)]
+    if not conditioned_rates.empty:
+        raise NotImplementedError(
+            f"{source}: an offpeak_min/offpeak_max condition on a rate row ({list(conditioned_rates['component'])}) "
+            f"is not modelled yet — only multipliers carry one"
+        )
     conditioned_fixed = fixed_rows[fixed_rows[conditions].notna().any(axis=1)]
     if not conditioned_fixed.empty:
         raise NotImplementedError(f"{source}: conditions on €/yr rows {list(conditioned_fixed['component'])} are not modelled yet")
@@ -440,9 +579,9 @@ def build_regimes(rows: pd.DataFrame, source: str) -> list[Regime]:
     # Then the shares, each a percentage of its components as they stand now,
     # after the discount: the CTA is 5 % of the TURPE fees the plant actually
     # pays, so in the TURPE reduction's regime it is 5 % of the reduced fees.
-    def regime(name, h_lo, h_hi, e_lo, e_hi, band, segment, scale=None):
+    def regime(name, h_lo, h_hi, e_lo, e_hi, band, segment, scale=None, offpeak=(0.0, INF)):
         scale = scale or {}
-        piece = Regime(name, h_lo, h_hi, e_lo, e_hi)
+        piece = Regime(name, h_lo, h_hi, e_lo, e_hi, *offpeak)
         for row in fixed_rows.itertuples():
             piece.add(row.component, fixed=row.value * scale.get(row.component, 1.0))
         for component, parts in _component_terms(rates, band, segment, source).items():
@@ -482,9 +621,14 @@ def build_regimes(rows: pd.DataFrame, source: str) -> list[Regime]:
     # plant inside the discount's box also fits the base regime of its band;
     # both are solved and the cheaper, the discount, wins. That is why only
     # factors up to 1 are allowed: one above would never win and never apply.
+    # An off-peak range cuts nothing: no base regime has one, so it is carried
+    # into each of the discount's regimes as a bound of its own, as the TURPE
+    # reduction for anti-cyclical sites holds in every h band.
     for row in multipliers.itertuples():
         lo, hi = _bound(row.h_min, 0.0), _bound(row.h_max, INF)
         e_min = _bound(row.e_min_mwh, 0.0)
+        offpeak = (_bound(row.offpeak_min, 0.0), _bound(row.offpeak_max, INF))
+        offpeak_label = "" if offpeak == (0.0, INF) else "_" + _label("op", *offpeak)
         scale = {name: row.value for name in _applies_to(row.applies_to)}
         for band in bands:
             h_lo, h_hi = max(lo, band[0]), min(hi, band[1])
@@ -495,8 +639,8 @@ def build_regimes(rows: pd.DataFrame, source: str) -> list[Regime]:
                 if e_lo >= window[1]:
                     continue
                 name = f"{row.component}_{_label('h', h_lo, h_hi)}" + (
-                    "_" + _label("e", e_lo, window[1]) if many_segments or e_lo > 0 else "")
-                regimes.append(regime(name, h_lo, h_hi, e_lo, window[1], band, segment, scale))
+                    "_" + _label("e", e_lo, window[1]) if many_segments or e_lo > 0 else "") + offpeak_label
+                regimes.append(regime(name, h_lo, h_hi, e_lo, window[1], band, segment, scale, offpeak))
 
     return regimes
 
@@ -558,11 +702,22 @@ def build_charges(path: Path, area: str) -> dict:
     terms = {row.component: (None if pd.isna(row.national_term) else row.national_term)
              for row in rows.itertuples()}
 
+    priced = {consumer: _consumer_charges(tariff, consumer, source) for consumer in consumers}
+    # A discount that holds for an off-peak range needs the hours' weights.
+    calendar = read_offpeak_calendar(path)
+    if calendar is None:
+        conditioned = sorted({regime["name"] for own in priced.values() for regime in own["grid"]["regimes"]
+                              if regime["offpeak_min"] or regime["offpeak_max"] is not None})
+        if conditioned:
+            raise ValueError(f"{source}: regimes {conditioned} hold for an off-peak share, "
+                             f"but the workbook has no {PERIODS_SHEET!r} sheet that says which hours are off-peak")
+
     return {
         "area": area,
         "source": source.replace("\\", "/"),
         "national_terms": terms,
-        "consumers": {consumer: _consumer_charges(tariff, consumer, source) for consumer in consumers},
+        "offpeak_calendar": calendar,
+        "consumers": priced,
     }
 
 
@@ -570,7 +725,7 @@ def default_charges(area: str) -> dict:
     """An area without a workbook: its grid and its connection are priced from
     the config's `grid` block, and nothing is charged on consumption, whichever
     consumer the run is charged as."""
-    return {"area": area, "source": "config", "national_terms": {}, "consumers": None}
+    return {"area": area, "source": "config", "national_terms": {}, "offpeak_calendar": None, "consumers": None}
 
 
 def for_consumer(charges: dict | None, consumer: str) -> dict | None:
@@ -583,7 +738,8 @@ def for_consumer(charges: dict | None, consumer: str) -> dict | None:
     if charges is None:
         return None
     flat = {"area": charges["area"], "source": charges["source"], "consumer": consumer,
-            "national_terms": charges.get("national_terms") or {}}
+            "national_terms": charges.get("national_terms") or {},
+            "offpeak_calendar": charges.get("offpeak_calendar")}
     if charges.get("consumers") is None:
         return {**flat, "grid": {"regimes": None},
                 "consumption": {"eur_per_mwh": 0.0, "components": {}}, "connection": None}
@@ -606,6 +762,9 @@ def for_consumer(charges: dict | None, consumer: str) -> dict | None:
 # The column: €/MWh on every MWh imported over the grid, on top of the market
 # price, hour by hour.
 FEE_COLUMN = "fee_per_mwh"
+# The weight each hour's import counts at in the off-peak share (see
+# offpeak_weights); only in the file of an area whose workbook has a calendar.
+OFFPEAK_COLUMN = "offpeak_weight"
 # The metadata key holding the rest, as JSON.
 METADATA_KEY = b"electricity_charges"
 
@@ -661,10 +820,15 @@ def charges_frame(charges: dict, index: pd.DatetimeIndex) -> tuple[pd.DataFrame,
     The fee is the same in every hour for DEU, whose tariff has no time-of-use
     charges; a country with them (FRA's peak and off-peak periods) fills the
     column hour by hour, on the same naive hourly index the market series use.
+    An area whose workbook has an off-peak calendar (FRA) gets a second column,
+    each hour's weight in the off-peak share.
     """
     fee, hourly, split = split_hourly(charges)
     table = pd.DataFrame({FEE_COLUMN: float(fee)}, index=index)
     table.index.name = "time"
+    calendar = charges.get("offpeak_calendar")
+    if calendar:
+        table[OFFPEAK_COLUMN] = offpeak_weights(calendar, index, charges.get("source", "")).to_numpy()
     metadata = {**split, "hourly_fee": {"eur_per_mwh": _num(fee),
                                          "components": {name: _num(rate) for name, rate in hourly.items()}}}
     return table, metadata
@@ -678,9 +842,9 @@ def write_charges_parquet(path: Path, table: pd.DataFrame, metadata: dict) -> No
     pq.write_table(arrow, path)
 
 
-def read_charges_parquet(path: Path) -> tuple[pd.Series, dict]:
-    """The hourly fee and the charges of one charges parquet."""
+def read_charges_parquet(path: Path) -> tuple[pd.DataFrame, dict]:
+    """The hourly table (the fee, and the off-peak weights where the area has them) and the charges of one charges parquet."""
     metadata = pq.read_schema(path).metadata or {}
     if METADATA_KEY not in metadata:
         raise ValueError(f"{path} has no {METADATA_KEY.decode()!r} metadata; it is not a charges parquet")
-    return pd.read_parquet(path)[FEE_COLUMN], json.loads(metadata[METADATA_KEY])
+    return pd.read_parquet(path), json.loads(metadata[METADATA_KEY])
