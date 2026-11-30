@@ -47,6 +47,10 @@ def main() -> None:
                      f"({', '.join(consumption['components']) or 'none'})")
             log.info(f"{area}/{consumer}: connection {connection['capex_eur_per_mw']} EUR/MW plus "
                      f"{connection['capex_eur']} EUR once ({', '.join(connection['components']) or 'none'})")
+            tax = own["capacity_tax"]
+            if tax["components"]:
+                log.info(f"{area}/{consumer}: {tax['eur_per_mw_per_year']} EUR/MW/yr on the average import "
+                         f"in the peak hours ({', '.join(tax['components'])})")
     else:
         charges = _tariff.default_charges(area)
         log.info(f"{area}: no electricity-charges workbook, the config's grid fees apply")

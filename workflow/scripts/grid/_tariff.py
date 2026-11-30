@@ -60,7 +60,7 @@ Where the regimes come from, in the tariff sheet's terms:
   reduction for anti-cyclical sites: one factor from 44 % off-peak, another
   from 40 to 44 % with at least 500 GWh). The share is the import in off-peak
   hours over all the import, each hour counted at its weight in the
-  workbook's `periods` sheet (see read_offpeak_calendar). France counts the
+  workbook's `offpeak_periods` sheet (see read_offpeak_calendar). France counts the
   low season's off-peak hours (Apr–Oct) in full and the high season's by
   half: its off-peak rate is (off-peak energy + low-season off-peak energy)
   / (2 × energy). The share is a ratio of two sums of the same hourly import,
@@ -84,6 +84,14 @@ What stays out of the regimes:
   decision an LP could only price with a binary variable; as every grid run of
   a workbook area builds one (see the tiers above), it is a constant instead,
   which the solve adds to every regime's cost.
+* **the capacity tax** — `peak_import_eur_per_mw_per_year` rows (FRA's
+  capacity_tax): a rate on the plant's reference power, its average import
+  over the peak hours of the year's peak days (the workbook's `peak_periods`
+  sheet, see read_peak_calendar). No discount scales it, so it is the same in
+  every regime. The peak days are chosen from the run's prices, so the solve
+  picks them (`capacity_peak_hours`); with the days fixed, an average over
+  fixed hours is linear in the import, and the tax is exactly a €/MWh on the
+  import in those hours: rate / number of peak hours.
 
 The workbook's own sheets compute the values; pandas reads the values Excel
 cached on its last save, so the workbook has to be saved by Excel.
@@ -91,11 +99,13 @@ cached on its last save, so the workbook has to be saved by Excel.
 
 from __future__ import annotations
 
+import datetime
 import json
 import math
 from dataclasses import dataclass, field
 from pathlib import Path
 
+import numpy as np
 import pandas as pd
 import pyarrow as pa
 import pyarrow.parquet as pq
@@ -108,6 +118,7 @@ FIXED = "fee_eur_per_year"  # per year, whatever the plant does (metering)
 MULTIPLIER = "multiplier"  # a factor on other rows (the §19 discount, the TURPE reduction)
 PERCENT_OF = "percent_of"  # a percentage of other rows, after any discount (the French CTA)
 CONSUMPTION = "consumption_eur_per_mwh"  # per MWh consumed, own renewables included
+PEAK_IMPORT = "peak_import_eur_per_mw_per_year"  # per MW imported on average in the peak hours (the French capacity tax)
 CONNECTION = ("connection_capex_eur", "connection_capex_eur_per_mw")  # paid once for the connection
 
 # The unit the `unit` column must give for each model_variable. A check, not a
@@ -121,6 +132,7 @@ UNITS = {
     MULTIPLIER: "factor",
     PERCENT_OF: "percent",
     CONSUMPTION: "EUR/MWh",
+    PEAK_IMPORT: "EUR/MW/yr",
     "connection_capex_eur": "EUR",
     "connection_capex_eur_per_mw": "EUR/MW",
 }
@@ -128,10 +140,11 @@ UNITS = {
 # A workbook may have them, empty: only a row that fills one is refused, so it
 # is not read as if its time window were not there.
 UNSUPPORTED_COLUMNS = ("period",)
-# The off-peak calendar's sheets (see read_offpeak_calendar). The day types a
+# The calendar sheets (see read_offpeak_calendar, read_peak_calendar). The day types a
 # period row may name: a public holiday is a holiday whatever weekday it falls
 # on, any other Saturday or Sunday a weekend, every other day a weekday.
-PERIODS_SHEET, HOLIDAYS_SHEET, SETTINGS_SHEET = "periods", "holidays", "settings"
+OFFPEAK_PERIODS_SHEET, PEAK_PERIODS_SHEET = "offpeak_periods", "peak_periods"
+HOLIDAYS_SHEET, SETTINGS_SHEET = "holidays", "settings"
 DAYTYPES = ("weekday", "weekend", "holiday")
 # The keys the `params` column may hold (see _parse_params).
 KNOWN_PARAMS = ("one_of",)
@@ -242,7 +255,8 @@ def _applies_to(text) -> list[str]:
 
 
 def read_workbook(path: Path) -> pd.DataFrame:
-    """The tariff sheet, the only one the model reads; the others compute its values."""
+    """The tariff sheet. The calendar sheets are read by read_offpeak_calendar and
+    read_peak_calendar; the others only compute the tariff sheet's values."""
     return pd.read_excel(path, sheet_name="tariff").dropna(how="all")
 
 
@@ -250,6 +264,11 @@ def _months(text, source: str) -> list[int]:
     """The `months` cell as month numbers: "1-3, 11-12" → [1, 2, 3, 11, 12]; empty is every month."""
     if pd.isna(text) or not str(text).strip():
         return list(range(1, 13))
+    # Excel reads a typed "4-10" as 4 October unless the cell is formatted as
+    # text, and the sheet then holds a date.
+    if isinstance(text, (pd.Timestamp, datetime.date)):
+        raise ValueError(f"{source}: a months cell holds the date {text:%Y-%m-%d}, which Excel made of a "
+                         f"range like '{text.day}-{text.month}'; format the cell as text and type the range again")
     months = []
     for item in str(text).split(","):
         first, _, last = item.strip().partition("-")
@@ -259,62 +278,109 @@ def _months(text, source: str) -> list[int]:
     return sorted(set(months))
 
 
-def read_offpeak_calendar(path: Path) -> dict | None:
-    """The workbook's off-peak calendar, or None for a workbook without a `periods` sheet.
-
-    The `periods` sheet cuts every hour of the year into periods, each row one
-    stretch of local clock hours (hour_from ≤ hour < hour_to) on some months and
-    day types, with the weight its import counts at in the off-peak share
-    (`offpeak_weight`; 0 for the hours that are not off-peak). FRA: offpeak_high
-    at 0.5, offpeak_low at 1, day at 0. The `holidays` sheet lists the public
-    holidays, which are their own day type; the `settings` sheet's `timezone`
-    the clock the hours are in.
-    """
-    sheets = pd.read_excel(path, sheet_name=None)
-    if PERIODS_SHEET not in sheets:
-        return None
-    source = str(path)
-    periods = sheets[PERIODS_SHEET].dropna(how="all")
+def _clock(sheets: dict, sheet: str, source: str) -> dict:
+    """What every calendar sheet shares: the `settings` sheet's timezone, the
+    clock its hours are in, and the `holidays` sheet's public holidays."""
     settings = sheets.get(SETTINGS_SHEET)
     timezone = None
     if settings is not None:
         found = settings.loc[settings["name"] == "timezone", "value"]
         timezone = found.iloc[0] if not found.empty else None
     if not isinstance(timezone, str) or not timezone.strip():
-        raise ValueError(f"{source}: a periods sheet needs the settings sheet's timezone, the clock its hours are in")
+        raise ValueError(f"{source}: the {sheet} sheet needs the settings sheet's timezone, the clock its hours are in")
     holidays = sheets.get(HOLIDAYS_SHEET)
     dates = [] if holidays is None else sorted(
         pd.to_datetime(holidays["date"].dropna()).dt.strftime("%Y-%m-%d").unique())
+    return {"timezone": timezone.strip(), "holidays": dates}
 
+
+def _hours(row, sheet: str, label: str, source: str) -> dict:
+    """One calendar row's months, day types and local hours (hour_from ≤ hour < hour_to)."""
+    daytypes = [name.strip() for name in str(row.daytypes).split("|")]
+    unknown = set(daytypes) - set(DAYTYPES)
+    if unknown:
+        raise ValueError(f"{source}: {sheet} row {label} names unknown day types {sorted(unknown)}; known: {DAYTYPES}")
+    hour_from, hour_to = int(row.hour_from), int(row.hour_to)
+    if not 0 <= hour_from < hour_to <= 24:
+        raise ValueError(f"{source}: {sheet} row {label} runs from {hour_from} to {hour_to} h, not within 0–24")
+    return {"months": _months(row.months, source), "daytypes": daytypes, "hour_from": hour_from, "hour_to": hour_to}
+
+
+def _calendar_rows(sheets: dict, sheet: str) -> pd.DataFrame | None:
+    """A calendar sheet's rows, or None where the workbook has no such sheet or leaves it empty."""
+    if sheet not in sheets:
+        return None
+    rows = sheets[sheet].dropna(how="all")
+    return None if rows.empty else rows
+
+
+def read_offpeak_calendar(path: Path, sheets: dict | None = None) -> dict | None:
+    """The workbook's off-peak calendar, or None for a workbook without an `offpeak_periods` sheet.
+
+    The `offpeak_periods` sheet cuts every hour of the year into periods, each
+    row one stretch of local clock hours (hour_from ≤ hour < hour_to) on some
+    months and day types, with the weight its import counts at in the off-peak
+    share (`offpeak_weight`; 0 for the hours that are not off-peak). FRA:
+    offpeak_high at 0.5, offpeak_low at 1, day at 0. The `holidays` sheet lists
+    the public holidays, which are their own day type; the `settings` sheet's
+    `timezone` the clock the hours are in.
+    """
+    source = str(path)
+    sheets = sheets if sheets is not None else pd.read_excel(path, sheet_name=None)
+    periods = _calendar_rows(sheets, OFFPEAK_PERIODS_SHEET)
+    if periods is None:
+        return None
     rows = []
     for row in periods.itertuples():
         if pd.isna(row.offpeak_weight):
             raise ValueError(f"{source}: period {row.period!r} has no offpeak_weight (0 for hours that are not off-peak)")
-        daytypes = [name.strip() for name in str(row.daytypes).split("|")]
-        unknown = set(daytypes) - set(DAYTYPES)
-        if unknown:
-            raise ValueError(f"{source}: period {row.period!r} names unknown day types {sorted(unknown)}; known: {DAYTYPES}")
-        hour_from, hour_to = int(row.hour_from), int(row.hour_to)
-        if not 0 <= hour_from < hour_to <= 24:
-            raise ValueError(f"{source}: period {row.period!r} runs from {hour_from} to {hour_to} h, not within 0–24")
-        rows.append({"period": str(row.period), "months": _months(row.months, source), "daytypes": daytypes,
-                     "hour_from": hour_from, "hour_to": hour_to, "offpeak_weight": float(row.offpeak_weight)})
-    return {"timezone": timezone.strip(), "periods": rows, "holidays": dates}
+        rows.append({"period": str(row.period), **_hours(row, OFFPEAK_PERIODS_SHEET, repr(row.period), source),
+                     "offpeak_weight": float(row.offpeak_weight)})
+    return {**_clock(sheets, OFFPEAK_PERIODS_SHEET, source), "periods": rows}
 
 
-def offpeak_weights(calendar: dict, index: pd.DatetimeIndex, source: str = "") -> pd.Series:
-    """The weight each hour of `index` counts at in the off-peak share.
+def read_peak_calendar(path: Path, sheets: dict | None = None) -> dict | None:
+    """The workbook's peak calendar for the capacity tax, or None for a workbook without a `peak_periods` sheet.
 
-    `index` is the model's: hourly and UTC-naive. Each hour is read on the
-    calendar's local clock (Paris for FRA, with its daylight saving) and must
-    fall in exactly one period row; a gap or an overlap stops the rule rather
-    than count an hour wrong. Every year of the run must have a holiday
-    listed, as every year has some: a year without is a holidays sheet that
-    does not reach it, which would read its holidays as weekdays. The run's
-    years are those of its UTC hours; the hours that spill into the next
-    local year at the run's end (23 h UTC on 31 December is 0 h on 1 January in
-    Paris) are read with that year's holidays where the sheet lists them, and
-    as ordinary days where not.
+    Each row of the `peak_periods` sheet is one stretch of local clock hours
+    (hour_from ≤ hour < hour_to) on some months and day types in which a peak
+    day's peak hours lie, and `peak_days` how many days of those months are
+    peak days. Rows with the same months make one season and must give the same
+    number. FRA: 7–10 h and 17–20 h on weekdays, 16 days in Jan–Mar and 6 in
+    Nov–Dec. Which days they are is chosen from the run's prices (see
+    `capacity_peak_hours`). The clock and the holidays are the off-peak
+    calendar's (`settings`, `holidays`).
+    """
+    source = str(path)
+    sheets = sheets if sheets is not None else pd.read_excel(path, sheet_name=None)
+    periods = _calendar_rows(sheets, PEAK_PERIODS_SHEET)
+    if periods is None:
+        return None
+    seasons: dict[tuple, dict] = {}
+    for number, row in enumerate(periods.itertuples(), start=1):
+        if pd.isna(row.peak_days) or int(row.peak_days) != row.peak_days or row.peak_days < 1:
+            raise ValueError(f"{source}: {PEAK_PERIODS_SHEET} row {number} needs peak_days, a whole number of days")
+        hours = _hours(row, PEAK_PERIODS_SHEET, str(number), source)
+        season = seasons.setdefault(tuple(hours["months"]), {"months": hours["months"],
+                                                             "peak_days": int(row.peak_days), "hours": []})
+        if season["peak_days"] != int(row.peak_days):
+            raise ValueError(f"{source}: the {PEAK_PERIODS_SHEET} rows for months {hours['months']} "
+                             f"give different peak_days ({season['peak_days']} and {int(row.peak_days)})")
+        season["hours"].append({key: hours[key] for key in ("daytypes", "hour_from", "hour_to")})
+    return {**_clock(sheets, PEAK_PERIODS_SHEET, source), "seasons": list(seasons.values())}
+
+
+def _local_days(calendar: dict, index: pd.DatetimeIndex, source: str) -> tuple[pd.DatetimeIndex, pd.Series]:
+    """Each hour of `index` on the calendar's local clock, and its day type.
+
+    `index` is the model's: hourly and UTC-naive. A public holiday is a holiday
+    whatever weekday it falls on, any other Saturday or Sunday a weekend.
+    Every year of the run must have a holiday listed, as every year has some:
+    a year without is a holidays sheet that does not reach it, which would read
+    its holidays as weekdays. The run's years are those of its UTC hours; the
+    hours that spill into the next local year at the run's end (23 h UTC on 31
+    December is 0 h on 1 January in Paris) are read with that year's holidays
+    where the sheet lists them, and as ordinary days where not.
     """
     local = index.tz_localize("UTC").tz_convert(calendar["timezone"])
     holidays = set(calendar["holidays"])
@@ -323,26 +389,70 @@ def offpeak_weights(calendar: dict, index: pd.DatetimeIndex, source: str = "") -
     if missing:
         raise ValueError(f"{source}: the holidays sheet lists no holiday in {missing}, "
                          f"which the run's hours reach; add that year's public holidays")
-    dates = local.strftime("%Y-%m-%d")
     daytype = pd.Series("weekday", index=index)
     daytype[local.dayofweek >= 5] = "weekend"
-    daytype[dates.isin(holidays)] = "holiday"
+    daytype[local.strftime("%Y-%m-%d").isin(holidays)] = "holiday"
+    return local, daytype
 
+
+def _in(hours: dict, local: pd.DatetimeIndex, daytype: pd.Series, months) -> np.ndarray:
+    """Which hours a calendar row holds: its months, its day types, its stretch of the clock."""
+    return (local.month.isin(months) & daytype.isin(hours["daytypes"]).to_numpy()
+            & (local.hour >= hours["hour_from"]) & (local.hour < hours["hour_to"]))
+
+
+def offpeak_weights(calendar: dict, index: pd.DatetimeIndex, source: str = "") -> pd.Series:
+    """The weight each hour of `index` counts at in the off-peak share.
+
+    Each hour is read on the calendar's local clock (Paris for FRA, with its
+    daylight saving; see `_local_days`) and must fall in exactly one row of
+    the offpeak_periods sheet; a gap or an overlap stops the rule rather than
+    count an hour wrong.
+    """
+    local, daytype = _local_days(calendar, index, source)
     weight = pd.Series(0.0, index=index)
     matches = pd.Series(0, index=index)
     for row in calendar["periods"]:
-        hit = (local.month.isin(row["months"]) & daytype.isin(row["daytypes"]).to_numpy()
-               & (local.hour >= row["hour_from"]) & (local.hour < row["hour_to"]))
+        hit = _in(row, local, daytype, row["months"])
         weight[hit] = row["offpeak_weight"]
         matches[hit] += 1
     for count, what in ((0, "no period"), (2, "more than one period")):
         wrong = matches[matches == count] if count == 0 else matches[matches >= count]
         if not wrong.empty:
             first = local[matches.index.get_loc(wrong.index[0])]
-            raise ValueError(f"{source}: {len(wrong)} hours fall in {what} of the periods sheet, "
+            raise ValueError(f"{source}: {len(wrong)} hours fall in {what} of the {OFFPEAK_PERIODS_SHEET} sheet, "
                              f"the first {first:%Y-%m-%d %H:%M} local time")
     weight.index.name = "time"
     return weight
+
+
+def capacity_peak_hours(calendar: dict, price: pd.Series, source: str = "") -> pd.Series:
+    """Which hours of the run are the capacity tax's peak hours: True in them.
+
+    In each season, the days whose peak hours (the season's rows, on the local
+    clock) have the highest mean price, as many as its peak_days. France's
+    grid operator signals the peak days a day ahead by the expected strain on
+    the system; under the model's perfect foresight the price stands in for
+    it, as in elec-cost. Both of a winter's seasons are taken from the run's
+    own year (Jan–Mar and Nov–Dec of the same calendar year), not from one
+    November-to-March delivery period. A season with fewer candidate days in
+    the run than it needs stops the solve rather than charge the tax on too
+    few hours.
+    """
+    local, daytype = _local_days(calendar, price.index, source)
+    dates = pd.Series(local.strftime("%Y-%m-%d"), index=price.index)
+    peak = pd.Series(False, index=price.index)
+    for season in calendar["seasons"]:
+        candidate = np.zeros(len(price), dtype=bool)
+        for hours in season["hours"]:
+            candidate |= _in(hours, local, daytype, season["months"])
+        days = price[candidate].groupby(dates[candidate]).mean()
+        if len(days) < season["peak_days"]:
+            raise ValueError(f"{source}: months {season['months']} need {season['peak_days']} capacity peak days, "
+                             f"but the run's hours hold only {len(days)} candidate days")
+        chosen = days.nlargest(season["peak_days"]).index
+        peak |= candidate & dates.isin(chosen).to_numpy()
+    return peak
 
 
 def _select_rows(tariff: pd.DataFrame, consumer: str, source: str) -> pd.DataFrame:
@@ -664,8 +774,24 @@ def _connection(rows: pd.DataFrame) -> dict:
     }
 
 
+def _capacity_tax(rows: pd.DataFrame, source: str) -> dict:
+    """The rate on the reference power, in total and by component (FRA: capacity_tax)."""
+    taxed = rows[rows["model_variable"] == PEAK_IMPORT]
+    conditions = [column for column in ("h_min", "h_max", "e_min_mwh", "tier_from_mwh", "tier_to_mwh",
+                                        "offpeak_min", "offpeak_max") if column in taxed]
+    conditioned = taxed[taxed[conditions].notna().any(axis=1)]
+    if not conditioned.empty:
+        raise NotImplementedError(f"{source}: conditions on {PEAK_IMPORT} rows {list(conditioned['component'])} "
+                                  f"are not modelled yet")
+    components = {}
+    for row in taxed.itertuples():
+        components[row.component] = components.get(row.component, 0.0) + row.value
+    return {"eur_per_mw_per_year": _num(sum(components.values())),
+            "components": {name: _num(value) for name, value in components.items()}}
+
+
 def _consumer_charges(tariff: pd.DataFrame, consumer: str, source: str) -> dict:
-    """One consumer's grid regimes, consumption charge and connection costs."""
+    """One consumer's grid regimes, consumption charge, connection costs and capacity tax."""
     rows = _select_rows(tariff, consumer, source)
     rate, components = _consumption(rows)
     return {
@@ -673,6 +799,7 @@ def _consumer_charges(tariff: pd.DataFrame, consumer: str, source: str) -> dict:
         "consumption": {"eur_per_mwh": _num(rate),
                         "components": {name: _num(value) for name, value in components.items()}},
         "connection": _connection(rows),
+        "capacity_tax": _capacity_tax(rows, source),
     }
 
 
@@ -703,20 +830,29 @@ def build_charges(path: Path, area: str) -> dict:
              for row in rows.itertuples()}
 
     priced = {consumer: _consumer_charges(tariff, consumer, source) for consumer in consumers}
+    sheets = pd.read_excel(path, sheet_name=None)
     # A discount that holds for an off-peak range needs the hours' weights.
-    calendar = read_offpeak_calendar(path)
+    calendar = read_offpeak_calendar(path, sheets)
     if calendar is None:
         conditioned = sorted({regime["name"] for own in priced.values() for regime in own["grid"]["regimes"]
                               if regime["offpeak_min"] or regime["offpeak_max"] is not None})
         if conditioned:
-            raise ValueError(f"{source}: regimes {conditioned} hold for an off-peak share, "
-                             f"but the workbook has no {PERIODS_SHEET!r} sheet that says which hours are off-peak")
+            raise ValueError(f"{source}: regimes {conditioned} hold for an off-peak share, but the workbook has "
+                             f"no {OFFPEAK_PERIODS_SHEET!r} sheet, or an empty one, that says which hours are off-peak")
+    # A capacity tax needs the peak hours it is charged on.
+    peak_calendar = read_peak_calendar(path, sheets)
+    if peak_calendar is None:
+        taxed = sorted({name for own in priced.values() for name in own["capacity_tax"]["components"]})
+        if taxed:
+            raise ValueError(f"{source}: {taxed} are charged on the import in the peak hours, but the workbook "
+                             f"has no {PEAK_PERIODS_SHEET!r} sheet, or an empty one, that says which they are")
 
     return {
         "area": area,
         "source": source.replace("\\", "/"),
         "national_terms": terms,
         "offpeak_calendar": calendar,
+        "peak_calendar": peak_calendar,
         "consumers": priced,
     }
 
@@ -725,7 +861,8 @@ def default_charges(area: str) -> dict:
     """An area without a workbook: its grid and its connection are priced from
     the config's `grid` block, and nothing is charged on consumption, whichever
     consumer the run is charged as."""
-    return {"area": area, "source": "config", "national_terms": {}, "offpeak_calendar": None, "consumers": None}
+    return {"area": area, "source": "config", "national_terms": {}, "offpeak_calendar": None,
+            "peak_calendar": None, "consumers": None}
 
 
 def for_consumer(charges: dict | None, consumer: str) -> dict | None:
@@ -739,10 +876,12 @@ def for_consumer(charges: dict | None, consumer: str) -> dict | None:
         return None
     flat = {"area": charges["area"], "source": charges["source"], "consumer": consumer,
             "national_terms": charges.get("national_terms") or {},
-            "offpeak_calendar": charges.get("offpeak_calendar")}
+            "offpeak_calendar": charges.get("offpeak_calendar"),
+            "peak_calendar": charges.get("peak_calendar")}
     if charges.get("consumers") is None:
         return {**flat, "grid": {"regimes": None},
-                "consumption": {"eur_per_mwh": 0.0, "components": {}}, "connection": None}
+                "consumption": {"eur_per_mwh": 0.0, "components": {}}, "connection": None,
+                "capacity_tax": {"eur_per_mw_per_year": 0.0, "components": {}}}
     if consumer not in charges["consumers"]:
         raise ValueError(f"{charges['source']}: no charges for consumer {consumer!r}; "
                          f"the workbook names {sorted(charges['consumers'])}")

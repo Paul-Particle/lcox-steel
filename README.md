@@ -721,6 +721,22 @@ The workbook's `model_variable` says what each charge is levied on:
   part per MW replaces `grid.connection_capex_eur_per_mw`; the fixed sum is
   a constant, as every grid run builds a connection. Both are in the cost leaf
   `cost_grid_connection_capex`.
+- *the import in the peak hours* (`peak_import_eur_per_mw_per_year`): FRA's
+  `capacity_tax`, a rate on the plant's average import over the peak hours
+  of the year's peak days. The workbook's `peak_periods` sheet gives the peak
+  hours and how many peak days each season has (FRA: 7–10 h and 17–20 h on
+  weekdays, 16 days in Jan–Mar and 6 in Nov–Dec); the solve takes the
+  dearest weekdays of the run's prices, so the tax is a €/MWh on the import
+  in those hours (rate / number of peak hours, 141 €/MWh for FRA). It is part
+  of the grid connection's `fee` leaf.
+
+A discount may hold only for a range of the plant's off-peak share
+(`offpeak_min`/`offpeak_max`, FRA's TURPE reduction for anti-cyclical sites).
+The workbook's `offpeak_periods` sheet weights every hour of the year in that
+share (FRA: the low season's off-peak hours at 1, the high season's at 0.5,
+the rest 0), and the parquet carries the weights as its column
+`offpeak_weight`. Both calendar sheets read their hours on the clock of the
+`settings` sheet's `timezone`, with the `holidays` sheet's public holidays.
 
 Which rows bill the plant is the workbook's `consumer` column: a row names the
 consumer it applies to (DEU: `iron_steel` or `standard`), or none for every

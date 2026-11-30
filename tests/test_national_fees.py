@@ -201,3 +201,52 @@ def test_a_regime_for_an_off_peak_share_makes_the_plant_reach_it():
     assert bill["regime"].endswith("_op0.6-")
     assert bill["offpeak_share"] >= 0.6 - 1e-6
     assert bill["offpeak_min"] == 0.6
+
+
+# A capacity tax on the import in the peak hours of the dearest weekend day of
+# March: the test's two days are a weekend.
+WEEKEND_PEAK = {
+    "timezone": "UTC", "holidays": ["2025-01-01"],
+    "seasons": [{"months": [3], "peak_days": 1, "hours": [
+        {"daytypes": ["weekend"], "hour_from": 7, "hour_to": 10},
+        {"daytypes": ["weekend"], "hour_from": 17, "hour_to": 20}]}],
+}
+TAX = 18646.63
+
+
+def _taxed_area() -> national_fees.Area:
+    sheet = pd.concat([GERMAN, _sheet(_row("capacity_tax", "peak_import_eur_per_mw_per_year", TAX))],
+                      ignore_index=True)
+    charges = {"area": "DEU", "source": "test", "consumer": "iron_steel", "component_groups": {},
+               "peak_calendar": WEEKEND_PEAK, **_tariff._consumer_charges(sheet, "iron_steel", "test")}
+    table, metadata = _tariff.charges_frame(charges, INDEX)
+    return national_fees.Area("DEU", metadata, table[_tariff.FEE_COLUMN])
+
+
+def test_the_capacity_tax_bills_its_rate_on_the_average_import_in_the_peak_hours():
+    n, outcome = _solve(area=_taxed_area())
+    bill = outcome["meters"]["grid_import"]
+    tax = bill["capacity_tax"]
+    assert tax["peak_hours"] == 6 and tax["peak_days"] == ["2025-03-01"]
+    peak = national_fees.Meter("grid_import", _taxed_area(), PRICE, 0.0).capacity_peak_hours(n.snapshots)
+    reference = float(n.generators_t.p["grid_import"][peak].mean())
+    assert tax["reference_mw"] == pytest.approx(reference)
+    line = next(line for line in bill["charges"] if line["component"] == "capacity_tax")
+    assert line["eur_per_year"] == pytest.approx(TAX * reference)
+    # The tax is a network cost (a €/MWh in the peak hours), so the kept cost
+    # still adds up, and the report's leaves to its total.
+    outside = national_fees.outside_network_costs_eur_per_year(outcome)
+    assert _network_costs(n) + outside == pytest.approx(_kept_total(outcome), rel=1e-9)
+    assert bill["bill_eur_per_year"] == pytest.approx(sum(line["eur_per_year"] for line in bill["charges"]))
+    run = {"run": "DEU", "origin": "DEU", "destination": "DEU", "route": "h2-dri-eaf",
+           "start_date": "20250301", "end_date": "20250302"}
+    summary = extract_summary(n, "national", run, TEMPLATE)
+    assert summary["total_annual_cost_meur"] * 1e6 == pytest.approx(_kept_total(outcome), rel=1e-9)
+
+
+def test_the_capacity_tax_moves_the_import_out_of_the_peak_hours():
+    untaxed, _ = _solve()
+    taxed, outcome = _solve(area=_taxed_area())
+    peak = national_fees.Meter("grid_import", _taxed_area(), PRICE, 0.0).capacity_peak_hours(taxed.snapshots)
+    assert (taxed.generators_t.p["grid_import"][peak].sum()
+            < untaxed.generators_t.p["grid_import"][peak].sum())
