@@ -46,6 +46,10 @@ def main() -> None:
     hourly = metadata["hourly_fee"]
     log.info(f"{area}/{consumer}: {hourly['eur_per_mwh']} EUR/MWh on every imported MWh "
              f"({', '.join(hourly['components']) or 'none'}), {len(index)} hours, from {charges['source']}")
+    if _tariff.OFFPEAK_COLUMN in table:
+        weights = table[_tariff.OFFPEAK_COLUMN]
+        log.info(f"{area}: {int((weights > 0).sum())} of {len(index)} hours off-peak; a flat load "
+                 f"would count {weights.mean():.1%} off-peak")
     for regime in metadata["grid"]["regimes"] or []:
         log.info(f"  {regime['name']}: {regime['capacity_eur_per_mw_per_year']} EUR/MW/yr, "
                  f"{regime['energy_eur_per_mwh']} EUR/MWh on top, {regime['fixed_eur_per_year']} EUR/yr")

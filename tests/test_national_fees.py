@@ -19,7 +19,7 @@ from scripts.solve import national_fees
 from scripts.solve.build_network import build_network
 from scripts.solve.solve_network import _tie_battery_inverter
 from scripts.viz.compile_report import extract_summary
-from test_electricity_charges import GERMAN, _german_bill
+from test_electricity_charges import GERMAN, _german_bill, _row, _sheet
 
 # As solve_network sets it: xarray, under PyPSA's optimise, cannot index pandas 3's Arrow strings.
 pd.options.mode.string_storage = "python"
@@ -37,13 +37,13 @@ def _area(name="DEU", consumer="iron_steel") -> national_fees.Area:
     return national_fees.Area(name, metadata, table[_tariff.FEE_COLUMN])
 
 
-def _solve(route="h2-dri-eaf", cf=None, price=PRICE, destination_price=None):
+def _solve(route="h2-dri-eaf", cf=None, price=PRICE, destination_price=None, area=None):
     """Build a run, charge it as national in DEU at both ends, and solve it as solve_network does."""
     legs = {"sea": 17_965} if route.endswith("-export") else None
     n = build_network(route, TEMPLATE, cf if cf is not None else pd.DataFrame(index=INDEX),
                       price_series=price, transport_legs=legs, destination_price=destination_price)
     grid_cfg = TEMPLATE["grid"]
-    areas = {"DEU": _area()}
+    areas = {"DEU": area or _area()}
     wacc = TEMPLATE["finance"]["origin_wacc"]
     meters = [national_fees.Meter(name, areas["DEU"], series, wacc)
               for name, series in (("grid_import", price), ("destination_supply", destination_price))
@@ -164,3 +164,40 @@ def test_an_export_bills_each_end_on_its_own_connection():
     outside = national_fees.outside_network_costs_eur_per_year(outcome)
     assert _network_costs(n) + outside == pytest.approx(_kept_total(outcome), rel=1e-9)
 
+
+
+# Off-peak are the afternoons and evenings, which PRICE makes the dear half of
+# the day: a plant left to itself imports in the cheap mornings.
+AFTERNOONS = {
+    "timezone": "UTC", "holidays": ["2025-01-01"],
+    "periods": [
+        {"period": "day", "months": list(range(1, 13)), "daytypes": ["weekday", "weekend", "holiday"],
+         "hour_from": 0, "hour_to": 12, "offpeak_weight": 0.0},
+        {"period": "offpeak", "months": list(range(1, 13)), "daytypes": ["weekday", "weekend", "holiday"],
+         "hour_from": 12, "hour_to": 24, "offpeak_weight": 1.0},
+    ],
+}
+
+
+def _offpeak_area(keep: str) -> national_fees.Area:
+    """The German tariff with a discount from 60 % off-peak, and only the regimes whose name starts with `keep`."""
+    sheet = pd.concat([GERMAN, _sheet(_row("anticyclical", "multiplier", 0.5, offpeak=(0.6, float("nan")),
+                                           applies_to="leistungspreis, arbeitspreis"))], ignore_index=True)
+    charges = {"area": "DEU", "source": "test", "consumer": "iron_steel", "national_terms": {},
+               "offpeak_calendar": AFTERNOONS, **_tariff._consumer_charges(sheet, "iron_steel", "test")}
+    table, metadata = _tariff.charges_frame(charges, INDEX)
+    regimes = [regime for regime in metadata["grid"]["regimes"] if regime["name"].startswith(keep)]
+    metadata = {**metadata, "grid": {"regimes": regimes}}
+    return national_fees.Area("DEU", metadata, table[_tariff.FEE_COLUMN], table[_tariff.OFFPEAK_COLUMN])
+
+
+def test_a_regime_for_an_off_peak_share_makes_the_plant_reach_it():
+    """Unbound, the plant draws in the cheap mornings, far below 60 % off-peak;
+    in the anti-cyclical regime it shifts its import until it is at 60 %."""
+    _, free = _solve(area=_offpeak_area("h2500-"))
+    _, bound = _solve(area=_offpeak_area("anticyclical"))
+    assert free["meters"]["grid_import"]["offpeak_share"] < 0.6
+    bill = bound["meters"]["grid_import"]
+    assert bill["regime"].endswith("_op0.6-")
+    assert bill["offpeak_share"] >= 0.6 - 1e-6
+    assert bill["offpeak_min"] == 0.6

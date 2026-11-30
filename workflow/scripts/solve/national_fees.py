@@ -64,6 +64,8 @@ class Area:
     area: str
     charges: dict  # the parquet's metadata: grid regimes, consumption, connection
     fee: pd.Series  # €/MWh on every imported MWh, hourly
+    # Each hour's weight in the off-peak share; None for an area without an off-peak calendar.
+    offpeak_weight: pd.Series | None = None
 
     @property
     def regimes(self) -> list[dict] | None:
@@ -92,8 +94,9 @@ def read_areas(paths: list) -> dict[str, Area]:
     """Each area's charges, by area, from the run's charges parquets."""
     areas = {}
     for raw in paths:
-        fee, charges = _tariff.read_charges_parquet(Path(raw))
-        areas[charges["area"]] = Area(charges["area"], charges, fee)
+        table, charges = _tariff.read_charges_parquet(Path(raw))
+        areas[charges["area"]] = Area(charges["area"], charges, table[_tariff.FEE_COLUMN],
+                                      table.get(_tariff.OFFPEAK_COLUMN))
     return areas
 
 
@@ -153,20 +156,48 @@ def _weights(n: pypsa.Network) -> xr.DataArray:
                         dims="snapshot")
 
 
-def add_regime_bounds(n: pypsa.Network, meter_name: str, regime: dict) -> None:
-    """Keep the meter's (h, E) inside the regime's band. Call from extra_functionality.
+def offpeak_weights(n: pypsa.Network, meter: Meter) -> pd.Series:
+    """Each of the run's hours' weight in the meter's area's off-peak share."""
+    weights = meter.area.offpeak_weight
+    if weights is None:
+        raise ValueError(f"{meter.area.area}'s charges parquet has no {_tariff.OFFPEAK_COLUMN!r} column, "
+                         f"but a regime of its tariff holds for an off-peak share")
+    weights = weights.reindex(n.snapshots)
+    if weights.isna().any():
+        raise ValueError(f"{meter.area.area}'s charges parquet misses {int(weights.isna().sum())} of the "
+                         f"run's hours; it covers a different period")
+    return weights
+
+
+def add_regime_bounds(n: pypsa.Network, meter: Meter, regime: dict) -> None:
+    """Keep the meter's (h, E) and its off-peak share inside the regime's box. Call from extra_functionality.
 
     E is the meter's import over one average year, weighted as the objective is,
     as the tariff's bands are per year. h = E / p_nom is a ratio of two
     variables, so its bounds go in multiplied out (E ≥ h_min · p_nom,
     E ≤ h_max · p_nom), which keeps them linear. An open bound adds nothing.
+
+    The off-peak share is O / E, with O the import weighted hour by hour by the
+    area's off-peak weights (scripts/grid/_tariff.py, `offpeak_weights`): a
+    ratio again, in again multiplied out (O ≥ offpeak_min · E, O ≤ offpeak_max · E).
     """
     h_min, h_max = _bound(regime["h_min"], 0.0), _bound(regime["h_max"], math.inf)
     e_min, e_max = _bound(regime["e_min_mwh"], 0.0), _bound(regime["e_max_mwh"], math.inf)
+    # A regime from before the off-peak share has neither key: no bound.
+    op_min, op_max = _bound(regime.get("offpeak_min"), 0.0), _bound(regime.get("offpeak_max"), math.inf)
+    meter_name = meter.name
     model = n.model
-    energy = (model.variables["Generator-p"].sel(name=meter_name) * _weights(n)).sum("snapshot")
+    flow = model.variables["Generator-p"].sel(name=meter_name)
+    energy = (flow * _weights(n)).sum("snapshot")
     p_nom = model.variables["Generator-p_nom"].sel(name=meter_name)
     tag = f"{meter_name}_tariff"
+    if op_min > 0.0 or op_max < math.inf:
+        weights = xr.DataArray(offpeak_weights(n, meter).values, coords={"snapshot": n.snapshots}, dims="snapshot")
+        offpeak = (flow * _weights(n) * weights).sum("snapshot")
+        if op_min > 0.0:
+            model.add_constraints(offpeak - op_min * energy >= 0, name=f"{tag}_offpeak_min")
+        if op_max < math.inf:
+            model.add_constraints(offpeak - op_max * energy <= 0, name=f"{tag}_offpeak_max")
     if h_min > 0.0:
         model.add_constraints(energy - h_min * p_nom >= 0, name=f"{tag}_h_min")
     if h_max < math.inf:
@@ -256,7 +287,7 @@ def solve_cheapest(n: pypsa.Network, run: str, meters: list[Meter], grid_cfg: di
         def extra(n: pypsa.Network, snapshots, combo=combo) -> None:
             extra_functionality(n, snapshots)
             for name, regime in combo.items():
-                add_regime_bounds(n, name, regime)
+                add_regime_bounds(n, by_name[name], regime)
 
         status, condition = solve(n, extra)
         # A regime's bounds are hard constraints on top of the plant's fixed
@@ -323,6 +354,11 @@ def _meter_outcome(n: pypsa.Network, meter: Meter, regime: dict, grid_cfg: dict)
                                        + parts.get("fixed_eur_per_year", 0.0))})
     connection = charges["connection"]
     annuity = connection_annuity(grid_cfg, meter.wacc)
+    # The off-peak share the plant reached, as the area's tariff counts it.
+    offpeak_share = None
+    if meter.area.offpeak_weight is not None and energy > 0:
+        weighted = n.generators_t.p[meter.name] * n.snapshot_weightings["objective"]
+        offpeak_share = float((weighted * offpeak_weights(n, meter)).sum()) / energy
     return {
         "area": meter.area.area,
         "source": charges["source"],
@@ -330,6 +366,7 @@ def _meter_outcome(n: pypsa.Network, meter: Meter, regime: dict, grid_cfg: dict)
         "regime": regime["name"],
         "h_min": regime["h_min"], "h_max": regime["h_max"],
         "e_min_mwh": regime["e_min_mwh"], "e_max_mwh": regime["e_max_mwh"],
+        "offpeak_min": regime.get("offpeak_min"), "offpeak_max": regime.get("offpeak_max"),
         "capacity_eur_per_mw_per_year": float(regime["capacity_eur_per_mw_per_year"]),
         # The regime's own rate and the hourly fee's mean, which together are the
         # energy charge on top of the market price.
@@ -340,6 +377,7 @@ def _meter_outcome(n: pypsa.Network, meter: Meter, regime: dict, grid_cfg: dict)
         "peak_mw": peak,
         "energy_mwh_per_year": energy,
         "utilisation_hours": energy / p_nom if p_nom > 0 else None,
+        "offpeak_share": offpeak_share,
         "charges": lines,
         "bill_eur_per_year": sum(line["eur_per_year"] for line in lines),
         "connection": {
