@@ -512,3 +512,21 @@ def test_a_months_range_excel_turned_into_a_date_is_refused():
     """Typed into a cell not formatted as text, "4-10" is saved as 4 October."""
     with pytest.raises(ValueError, match="format the cell as text"):
         _tariff._months(pd.Timestamp("2026-10-04"), "test")
+
+
+@pytest.mark.parametrize(("value", "window"), [(24, 24), (24.0, 24), (1, None), (NA, None)])
+def test_the_utilisation_window_is_read_from_the_settings_sheet(value, window):
+    settings = pd.DataFrame({"name": ["timezone", _tariff.UTILISATION_WINDOW], "value": ["Europe/Paris", value]})
+    assert _tariff.read_utilisation_window({_tariff.SETTINGS_SHEET: settings}, "test") == window
+
+
+def test_no_utilisation_window_without_the_setting():
+    assert _tariff.read_utilisation_window({_tariff.SETTINGS_SHEET: SETTINGS}, "test") is None
+    assert _tariff.read_utilisation_window({}, "test") is None
+
+
+@pytest.mark.parametrize("value", [0, 2.5, "a day"])
+def test_a_utilisation_window_that_is_no_whole_number_of_hours_is_refused(value):
+    settings = pd.DataFrame({"name": [_tariff.UTILISATION_WINDOW], "value": [value]})
+    with pytest.raises(ValueError, match="whole number of hours"):
+        _tariff.read_utilisation_window({_tariff.SETTINGS_SHEET: settings}, "test")

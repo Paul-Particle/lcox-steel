@@ -19,7 +19,11 @@ A grid bill depends on the plant's utilisation hours h = E / p_nom and its
 annual energy E. Tariffs define h as annual import over peak import; p_nom of
 the grid import stands in for the peak because every MW of it is charged, so
 the optimum builds no more than its highest hourly import. Billing peaks are
-15-minute averages, so the hourly model reads h slightly high. Neither h nor E
+15-minute averages, so the hourly model reads h slightly high. A tariff that
+measures h against a longer average (FRA: the highest 24-hour rolling average
+of the import) says so in its settings sheet's `utilisation_window_h`; the
+solve then bounds h by that average instead of p_nom (see
+scripts/solve/national_fees.py, `add_regime_bounds`). Neither h nor E
 is known before the solve, and h is a ratio of two decision variables, so a
 plain LP cannot price it directly. Instead the tariff is cut into regimes:
 within each, the bill is linear,
@@ -803,6 +807,33 @@ def _consumer_charges(tariff: pd.DataFrame, consumer: str, source: str) -> dict:
     }
 
 
+# The settings sheet's row for how many hours the reference power of the
+# utilisation hours is averaged over (FRA: 24, the highest 24-hour rolling
+# average); an area without it measures h against the connection's size.
+UTILISATION_WINDOW = "utilisation_window_h"
+
+
+def read_utilisation_window(sheets: dict, source: str) -> int | None:
+    """The settings sheet's `utilisation_window_h`: utilisation hours are the
+    annual import over the highest average import over this many consecutive
+    hours. None where the row is missing or empty, or says 1: then the
+    connection's size p_nom stands in for the peak, as before."""
+    settings = sheets.get(SETTINGS_SHEET)
+    if settings is None:
+        return None
+    found = settings.loc[settings["name"] == UTILISATION_WINDOW, "value"]
+    if found.empty or pd.isna(found.iloc[0]):
+        return None
+    value = found.iloc[0]
+    try:
+        hours = float(value)
+    except (TypeError, ValueError):
+        raise ValueError(f"{source}: {UTILISATION_WINDOW} is {value!r}; it must be a whole number of hours") from None
+    if hours < 1 or not hours.is_integer():
+        raise ValueError(f"{source}: {UTILISATION_WINDOW} is {value!r}; it must be a whole number of hours, at least 1")
+    return None if hours == 1 else int(hours)
+
+
 def build_charges(path: Path, area: str) -> dict:
     """One area's charges as the dict written to resources/electricity_charges/{area}.yaml.
 
@@ -853,6 +884,7 @@ def build_charges(path: Path, area: str) -> dict:
         "national_terms": terms,
         "offpeak_calendar": calendar,
         "peak_calendar": peak_calendar,
+        UTILISATION_WINDOW: read_utilisation_window(sheets, source),
         "consumers": priced,
     }
 
@@ -862,7 +894,7 @@ def default_charges(area: str) -> dict:
     the config's `grid` block, and nothing is charged on consumption, whichever
     consumer the run is charged as."""
     return {"area": area, "source": "config", "national_terms": {}, "offpeak_calendar": None,
-            "peak_calendar": None, "consumers": None}
+            "peak_calendar": None, UTILISATION_WINDOW: None, "consumers": None}
 
 
 def for_consumer(charges: dict | None, consumer: str) -> dict | None:
@@ -877,7 +909,8 @@ def for_consumer(charges: dict | None, consumer: str) -> dict | None:
     flat = {"area": charges["area"], "source": charges["source"], "consumer": consumer,
             "national_terms": charges.get("national_terms") or {},
             "offpeak_calendar": charges.get("offpeak_calendar"),
-            "peak_calendar": charges.get("peak_calendar")}
+            "peak_calendar": charges.get("peak_calendar"),
+            UTILISATION_WINDOW: charges.get(UTILISATION_WINDOW)}
     if charges.get("consumers") is None:
         return {**flat, "grid": {"regimes": None},
                 "consumption": {"eur_per_mwh": 0.0, "components": {}}, "connection": None,
