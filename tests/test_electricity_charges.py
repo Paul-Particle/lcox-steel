@@ -7,6 +7,7 @@ workbook.
 """
 
 import math
+from pathlib import Path
 
 import pandas as pd
 import pytest
@@ -278,7 +279,7 @@ def test_a_discount_for_an_off_peak_range_carries_it_into_its_regime():
     assert written["offpeak_min"] == 0.44 and written["offpeak_max"] is None
 
 
-# The FRA workbook's periods sheet: off-peak weekday nights and every weekend
+# The FRA workbook's offpeak_periods sheet: off-peak weekday nights and every weekend
 # and holiday hour, the high season's at half weight, the low season's at full.
 FRENCH_CALENDAR = {
     "timezone": "Europe/Paris",
@@ -408,3 +409,106 @@ def test_an_area_without_a_workbook_charges_every_consumer_the_configs_grid_fees
     assert charges["consumer"] == "standard" and charges["source"] == "config"
     assert charges["grid"]["regimes"] is None and charges["connection"] is None
     assert charges["consumption"]["eur_per_mwh"] == 0.0
+
+
+# -- The capacity tax ---------------------------------------------------------
+
+SETTINGS = pd.DataFrame({"name": ["timezone"], "value": ["Europe/Paris"]})
+HOLIDAYS = pd.DataFrame({"date": pd.to_datetime(["2025-01-01", "2025-11-11", "2025-12-25"])})
+# The FRA workbook's peak_periods sheet.
+PEAK_PERIODS = pd.DataFrame({
+    "months": ["1-3", "1-3", "11-12", "11-12"],
+    "daytypes": ["weekday"] * 4,
+    "hour_from": [7, 17, 7, 17],
+    "hour_to": [10, 20, 10, 20],
+    "peak_days": [16, 16, 6, 6],
+})
+
+
+def _peak_calendar(periods=PEAK_PERIODS):
+    sheets = {"settings": SETTINGS, "holidays": HOLIDAYS, "peak_periods": periods}
+    return _tariff.read_peak_calendar(Path("test.xlsx"), sheets)
+
+
+def test_the_peak_periods_sheet_reads_as_two_seasons():
+    calendar = _peak_calendar()
+    assert calendar["timezone"] == "Europe/Paris"
+    assert [(season["months"], season["peak_days"], len(season["hours"])) for season in calendar["seasons"]] == [
+        ([1, 2, 3], 16, 2), ([11, 12], 6, 2)]
+
+
+def test_a_season_with_two_day_counts_is_refused():
+    periods = PEAK_PERIODS.copy()
+    periods.loc[1, "peak_days"] = 15
+    with pytest.raises(ValueError, match="different peak_days"):
+        _peak_calendar(periods)
+
+
+def test_an_empty_calendar_sheet_is_no_calendar():
+    """Excel saves a sheet that was added but not filled in as an empty one."""
+    assert _peak_calendar(pd.DataFrame()) is None
+    assert _tariff.read_offpeak_calendar(Path("test.xlsx"), {"offpeak_periods": pd.DataFrame()}) is None
+
+
+def test_the_offpeak_calendar_is_read_from_the_offpeak_periods_sheet():
+    periods = pd.DataFrame({"period": ["all"], "months": [NA], "daytypes": ["weekday|weekend|holiday"],
+                            "hour_from": [0], "hour_to": [24], "offpeak_weight": [1.0]})
+    sheets = {"settings": SETTINGS, "holidays": HOLIDAYS, "offpeak_periods": periods}
+    calendar = _tariff.read_offpeak_calendar(Path("test.xlsx"), sheets)
+    assert calendar["periods"][0]["months"] == list(range(1, 13))
+    # The old sheet name is not read any more.
+    assert _tariff.read_offpeak_calendar(Path("test.xlsx"), {"periods": periods}) is None
+
+
+def _winter_price():
+    """2025, hourly: 50 €/MWh, and dearer on a few chosen days."""
+    index = pd.date_range("2025-01-01", "2025-12-31 23:00", freq="h")
+    price = pd.Series(50.0, index=index)
+    # A Monday in February, dearest of all; a Saturday in January, dearer still
+    # but a weekend; Armistice Day, a Tuesday but a holiday.
+    for day, value in (("2025-02-03", 500.0), ("2025-01-04", 900.0), ("2025-11-11", 900.0)):
+        price[day] = value
+    return price
+
+
+def test_the_peak_hours_are_those_of_the_dearest_weekdays_in_each_season():
+    peak = _tariff.capacity_peak_hours(_peak_calendar(), _winter_price())
+    assert peak.sum() == (16 + 6) * 6
+    days = set(peak[peak].index.strftime("%Y-%m-%d"))
+    assert "2025-02-03" in days
+    assert not {"2025-01-04", "2025-11-11"} & days
+    # 7-10 h and 17-20 h in Paris are 6-9 h and 16-19 h UTC in winter.
+    assert set(peak[peak].index.hour) == {6, 7, 8, 16, 17, 18}
+    assert set(peak[peak].index.month) <= {1, 2, 3, 11, 12}
+
+
+def test_a_run_too_short_for_its_peak_days_is_refused():
+    price = _winter_price()["2025-01-01":"2025-01-31"]
+    with pytest.raises(ValueError, match="need 6 capacity peak days"):
+        _tariff.capacity_peak_hours(_peak_calendar(), price)
+
+
+def test_the_capacity_tax_is_its_own_charge_outside_the_regimes():
+    """No discount scales it, so no regime carries it."""
+    sheet = pd.concat([ANTICYCLICAL, _sheet(_row("capacity_tax", "peak_import_eur_per_mw_per_year", 18646.63))],
+                      ignore_index=True)
+    charges = _tariff._consumer_charges(sheet, "iron_steel", "test")
+    assert charges["capacity_tax"] == {"eur_per_mw_per_year": 18646.63, "components": {"capacity_tax": 18646.63}}
+    assert not any("capacity_tax" in regime["components"] for regime in charges["grid"]["regimes"])
+
+
+def test_a_capacity_tax_without_peak_periods_is_refused(tmp_path):
+    path = tmp_path / "FRA.xlsx"
+    sheet = _sheet(_row("drawing_electricity", "fee_eur_per_mwh", 4.2, consumer="iron_steel"),
+                   _row("capacity_tax", "peak_import_eur_per_mw_per_year", 18646.63)).assign(group=NA)
+    with pd.ExcelWriter(path) as writer:
+        sheet.to_excel(writer, sheet_name="tariff", index=False)
+        pd.DataFrame().to_excel(writer, sheet_name="peak_periods", index=False)
+    with pytest.raises(ValueError, match="no 'peak_periods' sheet, or an empty one"):
+        _tariff.build_charges(path, "FRA")
+
+
+def test_a_months_range_excel_turned_into_a_date_is_refused():
+    """Typed into a cell not formatted as text, "4-10" is saved as 4 October."""
+    with pytest.raises(ValueError, match="format the cell as text"):
+        _tariff._months(pd.Timestamp("2026-10-04"), "test")

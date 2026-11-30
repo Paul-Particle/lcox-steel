@@ -18,6 +18,10 @@ This module puts what they charge into the network and its optimisation:
   negative where a subsidy, on every MWh the plant's processes draw, from the
   grid or from its own renewables (see `add_consumption_charges`). It applies
   to RES-only national runs as well, which have no connection and solve once.
+* **The capacity tax** (FRA's capacity_tax): a rate per MW of the meter's
+  average import over the peak hours of the year's peak days, chosen on the
+  meter's own prices before the solve. With the hours fixed, it is a €/MWh on
+  the import in them, the same in every regime (see `capacity_tax_per_mwh`).
 
 An area without a workbook leaves its meter on the assumptions' `grid` fees, as
 a proxy run, and charges nothing on consumption.
@@ -75,6 +79,10 @@ class Area:
     def consumption_eur_per_mwh(self) -> float:
         return float((self.charges.get("consumption") or {}).get("eur_per_mwh") or 0.0)
 
+    @property
+    def capacity_tax_eur_per_mw_per_year(self) -> float:
+        return float((self.charges.get("capacity_tax") or {}).get("eur_per_mw_per_year") or 0.0)
+
 
 @dataclass
 class Meter:
@@ -88,6 +96,17 @@ class Meter:
     @property
     def from_workbook(self) -> bool:
         return bool(self.area.regimes)
+
+    def capacity_peak_hours(self, snapshots: pd.Index) -> pd.Series:
+        """The capacity tax's peak hours among the run's, chosen on this meter's
+        own prices (see _tariff.capacity_peak_hours). Empty-handed (all False)
+        where the area charges no capacity tax."""
+        if not self.area.capacity_tax_eur_per_mw_per_year:
+            return pd.Series(False, index=snapshots)
+        calendar = self.area.charges.get("peak_calendar")
+        if not calendar:
+            raise ValueError(f"{self.area.area} charges a capacity tax but its charges parquet has no peak calendar")
+        return _tariff.capacity_peak_hours(calendar, self.price.reindex(snapshots), self.area.charges.get("source", ""))
 
 
 def read_areas(paths: list) -> dict[str, Area]:
@@ -137,7 +156,8 @@ def apply_regime(n: pypsa.Network, meter: Meter, regime: dict, grid_cfg: dict) -
     `capital_cost` per MW of the connection a year: its annualised capex per MW
     from the workbook plus the regime's capacity charge. `marginal_cost` per MWh
     imported: the market price, the hourly fee column (what every regime charges
-    alike) and the regime's own energy rate on top.
+    alike), the capacity tax in its peak hours (`capacity_tax_per_mwh`) and the
+    regime's own energy rate on top.
     """
     fee = meter.area.fee.reindex(n.snapshots)
     if fee.isna().any():
@@ -147,7 +167,26 @@ def apply_regime(n: pypsa.Network, meter: Meter, regime: dict, grid_cfg: dict) -
         connection_annuity(grid_cfg, meter.wacc) * float(meter.area.charges["connection"]["capex_eur_per_mw"])
         + float(regime["capacity_eur_per_mw_per_year"])
     )
-    n.generators_t.marginal_cost[meter.name] = meter.price + fee + float(regime["energy_eur_per_mwh"])
+    n.generators_t.marginal_cost[meter.name] = (meter.price + fee + capacity_tax_per_mwh(n, meter)
+                                                + float(regime["energy_eur_per_mwh"]))
+
+
+def capacity_tax_per_mwh(n: pypsa.Network, meter: Meter) -> pd.Series:
+    """The capacity tax as a €/MWh on the import, hour by hour: 0 outside the peak hours.
+
+    The tax is rate × the average import over the H peak hours. With the hours
+    fixed before the solve, that is rate / H on every MWh imported in them. The
+    objective weights each hour (a window shorter than a year counts as one
+    average year), so the rate is divided by each hour's weight, and the
+    weighted cost comes back to rate × the average import, unweighted, as
+    the tax is billed.
+    """
+    peak = meter.capacity_peak_hours(n.snapshots)
+    rate = meter.area.capacity_tax_eur_per_mw_per_year
+    if not peak.any():
+        return pd.Series(0.0, index=n.snapshots)
+    weights = n.snapshot_weightings["objective"]
+    return (rate / int(peak.sum()) / weights).where(peak, 0.0)
 
 
 def _weights(n: pypsa.Network) -> xr.DataArray:
@@ -354,6 +393,13 @@ def _meter_outcome(n: pypsa.Network, meter: Meter, regime: dict, grid_cfg: dict)
                                        + parts.get("fixed_eur_per_year", 0.0))})
     connection = charges["connection"]
     annuity = connection_annuity(grid_cfg, meter.wacc)
+    # The capacity tax: rate × the average import over the peak hours, the
+    # reference power. In the network's costs already, as a €/MWh in those hours.
+    peak_hours = meter.capacity_peak_hours(n.snapshots)
+    tax_rate = meter.area.capacity_tax_eur_per_mw_per_year
+    reference_mw = float(n.generators_t.p[meter.name][peak_hours].mean()) if peak_hours.any() else 0.0
+    for name, rate in ((charges.get("capacity_tax") or {}).get("components") or {}).items():
+        lines.append({"component": name, "national_term": terms.get(name), "eur_per_year": float(rate) * reference_mw})
     # The off-peak share the plant reached, as the area's tariff counts it.
     offpeak_share = None
     if meter.area.offpeak_weight is not None and energy > 0:
@@ -378,6 +424,9 @@ def _meter_outcome(n: pypsa.Network, meter: Meter, regime: dict, grid_cfg: dict)
         "energy_mwh_per_year": energy,
         "utilisation_hours": energy / p_nom if p_nom > 0 else None,
         "offpeak_share": offpeak_share,
+        "capacity_tax": {"eur_per_mw_per_year": tax_rate, "peak_hours": int(peak_hours.sum()),
+                         "peak_days": sorted({str(day) for day in peak_hours[peak_hours].index.date}),
+                         "reference_mw": reference_mw, "eur_per_year": tax_rate * reference_mw},
         "charges": lines,
         "bill_eur_per_year": sum(line["eur_per_year"] for line in lines),
         "connection": {
