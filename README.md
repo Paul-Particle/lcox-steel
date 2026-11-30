@@ -706,7 +706,12 @@ The workbook's `model_variable` says what each charge is levied on:
   tiered surcharges' higher rate on the first GWh sits in the fixed €/yr of
   every regime, and the fixed costs are constants added to every regime's
   cost. The report gives the regime as `grid_tariff_regime` and the hours the
-  connection reached as `grid_utilisation_hours`.
+  connection reached as `grid_utilisation_hours`. Utilisation hours are the
+  annual import over the connection's size, unless the workbook's settings
+  sheet gives `utilisation_window_h`: then over the highest average import
+  over that many consecutive hours (FRA: 24, the highest 24-hour rolling
+  average). The lower h bound then goes into the LP as one constraint per
+  window; an upper h bound cannot, and is refused for such an area.
 - *consumption* (`consumption_eur_per_mwh`): the Industriestrompreis and the
   Strompreiskompensation, negative because they are subsidies; only the larger
   of the two is taken. They are paid on the electricity the plant's processes

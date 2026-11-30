@@ -80,6 +80,11 @@ class Area:
         return float((self.charges.get("consumption") or {}).get("eur_per_mwh") or 0.0)
 
     @property
+    def utilisation_window_h(self) -> int | None:
+        """The hours the reference power of h is averaged over; None: p_nom."""
+        return self.charges.get(_tariff.UTILISATION_WINDOW)
+
+    @property
     def capacity_tax_eur_per_mw_per_year(self) -> float:
         return float((self.charges.get("capacity_tax") or {}).get("eur_per_mw_per_year") or 0.0)
 
@@ -208,6 +213,24 @@ def offpeak_weights(n: pypsa.Network, meter: Meter) -> pd.Series:
     return weights
 
 
+def _check_hourly(n: pypsa.Network, meter: Meter) -> None:
+    """A rolling average over W hours needs the run's snapshots to be consecutive hours."""
+    steps = pd.Series(n.snapshots).diff().dropna()
+    if not (steps == pd.Timedelta(hours=1)).all():
+        raise ValueError(f"{meter.area.area} measures utilisation hours against a "
+                         f"{meter.area.utilisation_window_h}-hour rolling average, which needs consecutive "
+                         f"hourly snapshots; this run's are not")
+
+
+def reference_power_mw(n: pypsa.Network, meter: Meter) -> float:
+    """The solved meter's reference power of h: the highest average import over
+    the area's window of hours, or p_nom where the area has no window."""
+    window = meter.area.utilisation_window_h
+    if window is None:
+        return float(n.generators.at[meter.name, "p_nom_opt"])
+    return float(n.generators_t.p[meter.name].rolling(window).mean().max())
+
+
 def add_regime_bounds(n: pypsa.Network, meter: Meter, regime: dict) -> None:
     """Keep the meter's (h, E) and its off-peak share inside the regime's box. Call from extra_functionality.
 
@@ -215,6 +238,14 @@ def add_regime_bounds(n: pypsa.Network, meter: Meter, regime: dict) -> None:
     as the tariff's bands are per year. h = E / p_nom is a ratio of two
     variables, so its bounds go in multiplied out (E ≥ h_min · p_nom,
     E ≤ h_max · p_nom), which keeps them linear. An open bound adds nothing.
+
+    An area whose tariff measures h against the highest average import over W
+    consecutive hours (FRA: W = 24, `utilisation_window_h`) has h = E / P_W,
+    with P_W the maximum over all W-hour windows. E ≥ h_min · P_W holds exactly
+    when E ≥ h_min · (mean import over w) for every window w, one linear
+    constraint per window. E ≤ h_max · P_W would need the maximum itself, which
+    an LP cannot bound from below, so a regime with an upper h bound in such an
+    area is refused (FRA's have none).
 
     The off-peak share is O / E, with O the import weighted hour by hour by the
     area's off-peak weights (scripts/grid/_tariff.py, `offpeak_weights`): a
@@ -237,10 +268,25 @@ def add_regime_bounds(n: pypsa.Network, meter: Meter, regime: dict) -> None:
             model.add_constraints(offpeak - op_min * energy >= 0, name=f"{tag}_offpeak_min")
         if op_max < math.inf:
             model.add_constraints(offpeak - op_max * energy <= 0, name=f"{tag}_offpeak_max")
-    if h_min > 0.0:
-        model.add_constraints(energy - h_min * p_nom >= 0, name=f"{tag}_h_min")
-    if h_max < math.inf:
-        model.add_constraints(energy - h_max * p_nom <= 0, name=f"{tag}_h_max")
+    window = meter.area.utilisation_window_h
+    if window is None:
+        if h_min > 0.0:
+            model.add_constraints(energy - h_min * p_nom >= 0, name=f"{tag}_h_min")
+        if h_max < math.inf:
+            model.add_constraints(energy - h_max * p_nom <= 0, name=f"{tag}_h_max")
+    else:
+        if h_max < math.inf:
+            raise ValueError(f"{meter.area.area}: regime {regime['name']} holds up to {h_max} h, but the area "
+                             f"measures h against a {window}-hour rolling average, whose maximum an LP "
+                             f"cannot bound from below")
+        if h_min > 0.0:
+            _check_hourly(n, meter)
+            if window > len(n.snapshots):
+                raise ValueError(f"{meter.area.area}: the run has {len(n.snapshots)} hours, fewer than the "
+                                 f"{window}-hour window its utilisation hours are measured over")
+            # Each full window's import sum, from the window's last hour on.
+            windows = flow.rolling(snapshot=window).sum().isel(snapshot=slice(window - 1, None))
+            model.add_constraints(energy - (h_min / window) * windows >= 0, name=f"{tag}_h_min")
     if e_min > 0.0:
         model.add_constraints(energy >= e_min, name=f"{tag}_e_min")
     if e_max < math.inf:
@@ -380,6 +426,7 @@ def _meter_outcome(n: pypsa.Network, meter: Meter, regime: dict, grid_cfg: dict)
     energy = _annual_energy_mwh(n, meter.name)
     p_nom = float(n.generators.at[meter.name, "p_nom_opt"])
     peak = float(n.generators_t.p[meter.name].max())
+    reference = reference_power_mw(n, meter)
     hourly = charges["hourly_fee"]
     # The bill line by line, each component at its own rates: the hourly fee's
     # components on every imported MWh, then the regime's. The lines add up to
@@ -422,7 +469,10 @@ def _meter_outcome(n: pypsa.Network, meter: Meter, regime: dict, grid_cfg: dict)
         "p_nom_mw": p_nom,
         "peak_mw": peak,
         "energy_mwh_per_year": energy,
-        "utilisation_hours": energy / p_nom if p_nom > 0 else None,
+        # h as the tariff counts it: against p_nom, or the highest W-hour average.
+        "utilisation_window_h": meter.area.utilisation_window_h,
+        "reference_power_mw": reference,
+        "utilisation_hours": energy / reference if reference > 0 else None,
         "offpeak_share": offpeak_share,
         "capacity_tax": {"eur_per_mw_per_year": tax_rate, "peak_hours": int(peak_hours.sum()),
                          "peak_days": sorted({str(day) for day in peak_hours[peak_hours].index.date}),

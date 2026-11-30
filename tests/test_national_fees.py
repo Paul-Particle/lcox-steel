@@ -250,3 +250,42 @@ def test_the_capacity_tax_moves_the_import_out_of_the_peak_hours():
     peak = national_fees.Meter("grid_import", _taxed_area(), PRICE, 0.0).capacity_peak_hours(taxed.snapshots)
     assert (taxed.generators_t.p["grid_import"][peak].sum()
             < untaxed.generators_t.p["grid_import"][peak].sum())
+
+
+# France measures utilisation hours against the highest 24-hour rolling
+# average of the import, not the connection's size.
+def _windowed_area(window, keep="s19_discount_h8000-") -> national_fees.Area:
+    """The German tariff measuring h over `window` hours, with only the regimes whose name starts with `keep`."""
+    charges = {"area": "DEU", "source": "test", "consumer": "iron_steel", "national_terms": {},
+               _tariff.UTILISATION_WINDOW: window, **_tariff._consumer_charges(GERMAN, "iron_steel", "test")}
+    table, metadata = _tariff.charges_frame(charges, INDEX)
+    regimes = [regime for regime in metadata["grid"]["regimes"] if regime["name"].startswith(keep)]
+    metadata = {**metadata, "grid": {"regimes": regimes}}
+    return national_fees.Area("DEU", metadata, table[_tariff.FEE_COLUMN])
+
+
+def test_a_rolling_window_bounds_h_by_the_highest_window_average_not_p_nom():
+    """At 8000 h against p_nom the plant must import almost flat; against the
+    highest 24-hour average it may still follow the cheap mornings within a day."""
+    n, outcome = _solve(area=_windowed_area(24))
+    bill = outcome["meters"]["grid_import"]
+    flow = n.generators_t.p["grid_import"]
+    reference = float(flow.rolling(24).mean().max())
+    assert bill["utilisation_window_h"] == 24
+    assert bill["reference_power_mw"] == pytest.approx(reference)
+    assert bill["utilisation_hours"] == pytest.approx(bill["energy_mwh_per_year"] / reference)
+    assert bill["utilisation_hours"] >= 8000 * (1 - 1e-6)
+    # Against p_nom the same plant would be far below the band.
+    assert bill["energy_mwh_per_year"] / bill["p_nom_mw"] < 8000
+
+    _, flat = _solve(area=_windowed_area(None))
+    flat_bill = flat["meters"]["grid_import"]
+    assert flat_bill["utilisation_hours"] == pytest.approx(flat_bill["energy_mwh_per_year"] / flat_bill["p_nom_mw"])
+    assert flat_bill["utilisation_hours"] >= 8000 * (1 - 1e-6)
+    # The looser bound can only make the kept solve cheaper.
+    assert _kept_total(outcome) <= _kept_total(flat) * (1 + 1e-9)
+
+
+def test_a_rolling_window_refuses_an_upper_h_bound():
+    with pytest.raises(ValueError, match="rolling average"):
+        _solve(area=_windowed_area(24, keep="h0-2500"))
