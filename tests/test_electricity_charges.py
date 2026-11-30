@@ -259,7 +259,7 @@ def test_the_connection_costs_are_read_per_mw_and_once_by_component():
 def test_every_consumer_the_sheet_names_gets_its_own_charges():
     """iron_steel and standard each get the rows that name them plus the rows that
     name no one; the run picks one by name."""
-    area = {"area": "DEU", "source": "test", "component_groups": {},
+    area = {"area": "DEU", "source": "test", "national_terms": {},
             "consumers": {consumer: _tariff._consumer_charges(GERMAN, consumer, "test")
                           for consumer in ("iron_steel", "standard")}}
     steel, standard = (_tariff.for_consumer(area, consumer) for consumer in ("iron_steel", "standard"))

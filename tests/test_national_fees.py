@@ -31,7 +31,7 @@ SOLVER = {"output_flag": False}
 
 def _area(name="DEU", consumer="iron_steel") -> national_fees.Area:
     """The synthetic German tariff as a charges parquet would hold it."""
-    charges = {"area": name, "source": "test", "consumer": consumer, "component_groups": {},
+    charges = {"area": name, "source": "test", "consumer": consumer, "national_terms": {},
                **_tariff._consumer_charges(GERMAN, consumer, "test")}
     table, metadata = _tariff.charges_frame(charges, INDEX)
     return national_fees.Area(name, metadata, table[_tariff.FEE_COLUMN])

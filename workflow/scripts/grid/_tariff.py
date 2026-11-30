@@ -213,7 +213,7 @@ def _parse_params(text) -> dict:
 
 
 def _applies_to(text) -> list[str]:
-    """The `applies_to` cell as names: "leistungspreis, arbeitspreis" → ["leistungspreis", "arbeitspreis"]."""
+    """The `applies_to` cell as names: "power_fee, electricity_fee" → ["power_fee", "electricity_fee"]."""
     if pd.isna(text):
         return []
     return [name.strip() for name in str(text).split(",") if name.strip()]
@@ -553,13 +553,15 @@ def build_charges(path: Path, area: str) -> dict:
 
     rows = tariff[tariff["model_variable"].isin(UNITS)]
     # What each component is, for the report's list of charges: the workbook's
-    # own `group` column, carried through unread by the regimes.
-    groups = {row.component: (None if pd.isna(row.group) else row.group) for row in rows.itertuples()}
+    # own `national_term` column (the charge's name in the country's own
+    # terms: Leistungspreis, CTA), carried through unread by the regimes.
+    terms = {row.component: (None if pd.isna(row.national_term) else row.national_term)
+             for row in rows.itertuples()}
 
     return {
         "area": area,
         "source": source.replace("\\", "/"),
-        "component_groups": groups,
+        "national_terms": terms,
         "consumers": {consumer: _consumer_charges(tariff, consumer, source) for consumer in consumers},
     }
 
@@ -568,7 +570,7 @@ def default_charges(area: str) -> dict:
     """An area without a workbook: its grid and its connection are priced from
     the config's `grid` block, and nothing is charged on consumption, whichever
     consumer the run is charged as."""
-    return {"area": area, "source": "config", "component_groups": {}, "consumers": None}
+    return {"area": area, "source": "config", "national_terms": {}, "consumers": None}
 
 
 def for_consumer(charges: dict | None, consumer: str) -> dict | None:
@@ -581,7 +583,7 @@ def for_consumer(charges: dict | None, consumer: str) -> dict | None:
     if charges is None:
         return None
     flat = {"area": charges["area"], "source": charges["source"], "consumer": consumer,
-            "component_groups": charges.get("component_groups") or {}}
+            "national_terms": charges.get("national_terms") or {}}
     if charges.get("consumers") is None:
         return {**flat, "grid": {"regimes": None},
                 "consumption": {"eur_per_mwh": 0.0, "components": {}}, "connection": None}

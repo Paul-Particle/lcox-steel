@@ -306,7 +306,7 @@ def _annual_energy_mwh(n: pypsa.Network, generator: str) -> float:
 def _meter_outcome(n: pypsa.Network, meter: Meter, regime: dict, grid_cfg: dict) -> dict:
     """What the meter's grid bill and its connection came to, for n.meta and the report."""
     charges = meter.area.charges
-    groups = charges.get("component_groups") or {}
+    terms = charges.get("national_terms") or {}
     energy = _annual_energy_mwh(n, meter.name)
     p_nom = float(n.generators.at[meter.name, "p_nom_opt"])
     peak = float(n.generators_t.p[meter.name].max())
@@ -314,10 +314,10 @@ def _meter_outcome(n: pypsa.Network, meter: Meter, regime: dict, grid_cfg: dict)
     # The bill line by line, each component at its own rates: the hourly fee's
     # components on every imported MWh, then the regime's. The lines add up to
     # the bill.
-    lines = [{"component": name, "group": groups.get(name), "eur_per_year": float(rate) * energy}
+    lines = [{"component": name, "national_term": terms.get(name), "eur_per_year": float(rate) * energy}
              for name, rate in hourly["components"].items()]
     for name, parts in regime["components"].items():
-        lines.append({"component": name, "group": groups.get(name),
+        lines.append({"component": name, "national_term": terms.get(name),
                       "eur_per_year": (parts.get("capacity_eur_per_mw_per_year", 0.0) * p_nom
                                        + parts.get("energy_eur_per_mwh", 0.0) * energy
                                        + parts.get("fixed_eur_per_year", 0.0))})
@@ -348,7 +348,7 @@ def _meter_outcome(n: pypsa.Network, meter: Meter, regime: dict, grid_cfg: dict)
             "annuity_factor": annuity,
             "capex_eur_per_year": annuity * float(connection["capex_eur_per_mw"]) * p_nom,
             "lump_sum_eur_per_year": lump_sum_eur_per_year(meter, grid_cfg),
-            "charges": [{"component": name, "group": groups.get(name),
+            "charges": [{"component": name, "national_term": terms.get(name),
                          "eur_per_year": annuity * (float(parts.get("capex_eur_per_mw", 0.0)) * p_nom
                                                     + float(parts.get("capex_eur", 0.0)))}
                         for name, parts in connection["components"].items()],
