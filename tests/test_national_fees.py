@@ -217,7 +217,7 @@ TAX = 18646.63
 def _taxed_area() -> national_fees.Area:
     sheet = pd.concat([GERMAN, _sheet(_row("capacity_tax", "peak_import_eur_per_mw_per_year", TAX))],
                       ignore_index=True)
-    charges = {"area": "DEU", "source": "test", "consumer": "iron_steel", "component_groups": {},
+    charges = {"area": "DEU", "source": "test", "consumer": "iron_steel", "national_terms": {},
                "peak_calendar": WEEKEND_PEAK, **_tariff._consumer_charges(sheet, "iron_steel", "test")}
     table, metadata = _tariff.charges_frame(charges, INDEX)
     return national_fees.Area("DEU", metadata, table[_tariff.FEE_COLUMN])

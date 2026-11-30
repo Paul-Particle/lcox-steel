@@ -500,7 +500,7 @@ def test_the_capacity_tax_is_its_own_charge_outside_the_regimes():
 def test_a_capacity_tax_without_peak_periods_is_refused(tmp_path):
     path = tmp_path / "FRA.xlsx"
     sheet = _sheet(_row("drawing_electricity", "fee_eur_per_mwh", 4.2, consumer="iron_steel"),
-                   _row("capacity_tax", "peak_import_eur_per_mw_per_year", 18646.63)).assign(group=NA)
+                   _row("capacity_tax", "peak_import_eur_per_mw_per_year", 18646.63)).assign(national_term=NA)
     with pd.ExcelWriter(path) as writer:
         sheet.to_excel(writer, sheet_name="tariff", index=False)
         pd.DataFrame().to_excel(writer, sheet_name="peak_periods", index=False)
