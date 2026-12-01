@@ -289,3 +289,71 @@ def test_a_rolling_window_bounds_h_by_the_highest_window_average_not_p_nom():
 def test_a_rolling_window_refuses_an_upper_h_bound():
     with pytest.raises(ValueError, match="rolling average"):
         _solve(area=_windowed_area(24, keep="h0-2500"))
+
+
+# Tariff periods, as Spain's P1 to P6, on the test's own clock: mornings and
+# afternoons. A peaje by period the same in every regime, which goes into the
+# hourly fee, and a cargo by period that a discount from 10 GWh scales, which
+# stays in the regimes and is priced hour by hour from the period column (from
+# 1 GWh, the import every regime assumes, it would replace the base regime).
+HALVES = {
+    "timezone": "UTC", "holidays": ["2025-01-01"],
+    "periods": [
+        {"period": "morning", "months": list(range(1, 13)), "daytypes": ["weekday", "weekend", "holiday"],
+         "hour_from": 0, "hour_to": 12},
+        {"period": "afternoon", "months": list(range(1, 13)), "daytypes": ["weekday", "weekend", "holiday"],
+         "hour_from": 12, "hour_to": 24},
+    ],
+}
+PEAJE = {"morning": 4.0, "afternoon": 1.0}
+CARGO = {"morning": 2.0, "afternoon": 0.5}
+CARGO_FACTOR = 0.5
+
+
+def _period_area(peaje=PEAJE) -> national_fees.Area:
+    sheet = _sheet(
+        *[_row("electricity_fee", "fee_eur_per_mwh", rate, period=period) for period, rate in peaje.items()],
+        *[_row("system_charges_electricity_fee", "fee_eur_per_mwh", rate, period=period)
+          for period, rate in CARGO.items()],
+        _row("power_fee", "fee_eur_per_mw_per_year", 5000.0),
+        _row("system_charges_discount", "multiplier", CARGO_FACTOR, e_min=10_000, consumer="iron_steel",
+             applies_to="system_charges_electricity_fee"),
+    )
+    charges = {"area": "DEU", "source": "test", "consumer": "iron_steel", "national_terms": {},
+               "period_calendar": HALVES, **_tariff._consumer_charges(sheet, "iron_steel", "test")}
+    table, metadata = _tariff.charges_frame(charges, INDEX)
+    return national_fees.Area("DEU", metadata, table[_tariff.FEE_COLUMN], None, table[_tariff.PERIOD_COLUMN])
+
+
+def test_rates_by_period_bill_the_import_in_each_periods_hours():
+    n, outcome = _solve(area=_period_area())
+    bill = outcome["meters"]["grid_import"]
+    by_period = bill["energy_mwh_by_period"]
+    flow = n.generators_t.p["grid_import"] * n.snapshot_weightings["objective"]
+    assert by_period["morning"] == pytest.approx(float(flow[INDEX.hour < 12].sum()))
+    assert sum(by_period.values()) == pytest.approx(bill["energy_mwh_per_year"])
+    # The plant imports well over 10 GWh a year, so the discounted regime wins.
+    assert bill["regime"].startswith("system_charges_discount")
+    expected = (5000.0 * bill["p_nom_mw"]
+                + sum((PEAJE[p] + CARGO_FACTOR * CARGO[p]) * mwh for p, mwh in by_period.items()))
+    assert bill["bill_eur_per_year"] == pytest.approx(expected)
+    assert bill["bill_eur_per_year"] == pytest.approx(sum(line["eur_per_year"] for line in bill["charges"]))
+    # The averages the report adds up are the energy-weighted rates.
+    energy_part = sum((PEAJE[p] + CARGO_FACTOR * CARGO[p]) * mwh for p, mwh in by_period.items())
+    assert (bill["hourly_fee_eur_per_mwh"] + bill["energy_eur_per_mwh"]) * bill["energy_mwh_per_year"] \
+        == pytest.approx(energy_part)
+    outside = national_fees.outside_network_costs_eur_per_year(outcome)
+    assert _network_costs(n) + outside == pytest.approx(_kept_total(outcome), rel=1e-9)
+    run = {"run": "DEU", "origin": "DEU", "destination": "DEU", "route": "h2-dri-eaf",
+           "start_date": "20250301", "end_date": "20250302"}
+    summary = extract_summary(n, "national", run, TEMPLATE)
+    assert summary["total_annual_cost_meur"] * 1e6 == pytest.approx(_kept_total(outcome), rel=1e-9)
+
+
+def test_a_dear_period_moves_the_import_out_of_its_hours():
+    """The mornings are the cheap half of PRICE; a peaje that makes them dear
+    pushes the import into the afternoons."""
+    cheap, _ = _solve(area=_period_area({"morning": 0.0, "afternoon": 0.0}))
+    dear, _ = _solve(area=_period_area({"morning": 200.0, "afternoon": 0.0}))
+    mornings = INDEX.hour < 12
+    assert dear.generators_t.p["grid_import"][mornings].sum() < cheap.generators_t.p["grid_import"][mornings].sum()

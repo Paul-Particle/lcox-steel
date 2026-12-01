@@ -5,6 +5,8 @@ for the consumer the config names (`electricity_charges.consumer`):
 
 * the column `fee_per_mwh`: the €/MWh charged on every MWh imported over the
   grid, on top of the market price, hour by hour;
+* for an area with tariff periods (ESP), the column `period`: each hour's
+  period, for the rates by period that differ between regimes;
 * everything else as JSON in the Arrow schema metadata: the grid regimes the
   solve chooses between, the charges on consumption, the connection costs, and
   where they came from (see scripts/grid/_tariff.py, `charges_frame`).
@@ -46,6 +48,11 @@ def main() -> None:
     hourly = metadata["hourly_fee"]
     log.info(f"{area}/{consumer}: {hourly['eur_per_mwh']} EUR/MWh on every imported MWh "
              f"({', '.join(hourly['components']) or 'none'}), {len(index)} hours, from {charges['source']}")
+    if hourly["eur_per_mwh_by_period"]:
+        log.info(f"{area}: on top by tariff period, EUR/MWh: {hourly['eur_per_mwh_by_period']}")
+    if _tariff.PERIOD_COLUMN in table:
+        counts = table[_tariff.PERIOD_COLUMN].value_counts().sort_index()
+        log.info(f"{area}: hours by tariff period: {counts.to_dict()}")
     if _tariff.OFFPEAK_COLUMN in table:
         weights = table[_tariff.OFFPEAK_COLUMN]
         log.info(f"{area}: {int((weights > 0).sum())} of {len(index)} hours off-peak; a flat load "
