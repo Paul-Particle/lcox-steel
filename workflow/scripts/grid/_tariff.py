@@ -77,7 +77,13 @@ Where the regimes come from, in the tariff sheet's terms:
   `applies_to`, as they stand in each regime after its discount (the French
   CTA: 5 % of the metering, customer management and second-feed fees after
   the TURPE reduction). A share takes the shape of what it is a share of: of a
-  €/yr fee it is €/yr, of a rate it is a rate.
+  €/yr fee it is €/yr, of a rate it is a rate. `wholesale` in applies_to is
+  the market price of each hour, which only the solve knows: a share of it is
+  a fraction of each hour's price on the import (ESP's network losses, 1.5–
+  1.7 % by period), applied in the solve (scripts/solve/national_fees.py,
+  `regime_price_share`). A share may name no other share but one of the price
+  alone, which is worked out first: ESP's excise is 0.77 % of the price, the
+  losses and the tariff's components.
 
 * **tariff periods** — rate rows with a `period` (ESP's P1–P6), the hours of
   which the workbook's `periods` sheet gives (see read_period_calendar). So
@@ -148,6 +154,13 @@ CONNECTION = ("connection_capex_eur", "connection_capex_eur_per_mw")  # paid onc
 # The key a component's €/MWh by tariff period sits under, in a regime and in the hourly fee.
 BY_PERIOD = "energy_eur_per_mwh_by_period"
 CAPACITY_BY_PERIOD = "capacity_eur_per_mw_per_year_by_period"
+# The reserved name a `percent_of` row's applies_to may give for the market
+# price of each hour, which the solve knows and the tariff does not (ESP: the
+# network losses are 1.5–1.7 % of it, and the excise's base includes it).
+WHOLESALE = "wholesale"
+# The keys a share of the price sits under: a fraction of each hour's market
+# price, flat and by tariff period.
+PRICE_SHARE, PRICE_SHARE_BY_PERIOD = "price_share", "price_share_by_period"
 
 # The unit the `unit` column must give for each model_variable. A check, not a
 # conversion: the workbook converts to these units itself, and a row in any
@@ -207,17 +220,22 @@ class Regime:
     # €/MW/yr on the power contracted for each tariff period (ESP's peajes and
     # cargos power rates), on top of capacity_eur_per_mw_per_year, which is on p_nom.
     capacity_by_period: dict = field(default_factory=dict)
+    # A fraction of each hour's market price on the import, flat and by tariff
+    # period (ESP's network losses and the excise on the price and the losses).
+    price_share: float = 0.0
+    price_share_by_period: dict = field(default_factory=dict)
     components: dict = field(default_factory=dict)
 
     def add(self, component: str, capacity=0.0, energy=0.0, fixed=0.0, by_period=None,
-            capacity_by_period=None) -> None:
+            capacity_by_period=None, price_share=0.0, price_share_by_period=None) -> None:
         """Add one component's rates to the regime.
 
         The totals are what the solve prices; `components` keeps the same
         numbers by component, for the report's list of charges. Both grow
         together here, so the components always add up to the totals.
         `by_period` is a €/MWh for each period the component names,
-        `capacity_by_period` a €/MW/yr.
+        `capacity_by_period` a €/MW/yr; `price_share` a fraction of each
+        hour's market price, `price_share_by_period` one by period.
         """
         self.capacity_eur_per_mw_per_year += capacity
         self.energy_eur_per_mwh += energy
@@ -229,8 +247,12 @@ class Regime:
         entry["capacity_eur_per_mw_per_year"] += capacity
         entry["energy_eur_per_mwh"] += energy
         entry["fixed_eur_per_year"] += fixed
+        if price_share:
+            self.price_share += price_share
+            entry[PRICE_SHARE] = entry.get(PRICE_SHARE, 0.0) + price_share
         for total, key, rates in ((self.energy_by_period, BY_PERIOD, by_period),
-                                  (self.capacity_by_period, CAPACITY_BY_PERIOD, capacity_by_period)):
+                                  (self.capacity_by_period, CAPACITY_BY_PERIOD, capacity_by_period),
+                                  (self.price_share_by_period, PRICE_SHARE_BY_PERIOD, price_share_by_period)):
             for period, rate in (rates or {}).items():
                 total[period] = total.get(period, 0.0) + rate
                 own = entry.setdefault(key, {})
@@ -243,9 +265,12 @@ class Regime:
         def billed(value) -> bool:
             return any(rate != 0.0 for rate in value.values()) if isinstance(value, dict) else value != 0.0
 
+        def number(key, value):
+            return _share(value) if key in (PRICE_SHARE, PRICE_SHARE_BY_PERIOD) else _num(value)
+
         components = {
-            name: {key: ({period: _num(rate) for period, rate in value.items()} if isinstance(value, dict)
-                         else _num(value))
+            name: {key: ({period: number(key, rate) for period, rate in value.items()} if isinstance(value, dict)
+                         else number(key, value))
                    for key, value in parts.items() if billed(value)}
             for name, parts in self.components.items()
             if any(billed(value) for value in parts.values())
@@ -264,6 +289,8 @@ class Regime:
             "energy_by_period_eur_per_mwh": {period: _num(rate) for period, rate in self.energy_by_period.items()},
             "capacity_by_period_eur_per_mw_per_year": {period: _num(rate)
                                                        for period, rate in self.capacity_by_period.items()},
+            PRICE_SHARE: _share(self.price_share),
+            PRICE_SHARE_BY_PERIOD: {period: _share(rate) for period, rate in self.price_share_by_period.items()},
             "components": components,
         }
 
@@ -274,6 +301,12 @@ def _num(value: float):
         return None
     value = float(value)
     return int(value) if value.is_integer() else round(value, 6)
+
+
+def _share(value: float) -> float:
+    """A fraction of the price for the YAML: finer than _num's 6 decimals, as
+    the excise on the losses (0.77 % of 1.6 %) is a share of 0.000123."""
+    return round(float(value), 12)
 
 
 def _bound(value, default: float) -> float:
@@ -308,6 +341,12 @@ def _applies_to(text) -> list[str]:
     if pd.isna(text):
         return []
     return [name.strip() for name in str(text).split(",") if name.strip()]
+
+
+def _of_price_only(text) -> bool:
+    """Whether an applies_to cell names the market price alone: a share of the
+    price (ESP's network losses), which every other share may name in turn."""
+    return _applies_to(text) == [WHOLESALE]
 
 
 def read_workbook(path: Path) -> pd.DataFrame:
@@ -590,12 +629,16 @@ def _select_rows(tariff: pd.DataFrame, consumer: str, source: str) -> pd.DataFra
     if "period" not in rows:
         rows["period"] = math.nan
     rows["period"] = rows["period"].map(lambda value: value if pd.isna(value) else str(value).strip())
-    timed = rows[rows["period"].notna() & ~rows["model_variable"].isin(PERIOD_VARIABLES)]
+    # A share of the price alone may name a period too: ESP's network losses,
+    # a percentage of each hour's price that differs by period.
+    of_price = (rows["model_variable"] == PERCENT_OF) & rows["applies_to"].map(_of_price_only) \
+        if "applies_to" in rows else pd.Series(False, index=rows.index)
+    timed = rows[rows["period"].notna() & ~rows["model_variable"].isin(PERIOD_VARIABLES) & ~of_price]
     if not timed.empty:
         raise NotImplementedError(
             f"{source}: a period on {sorted(set(timed['component']))} "
             f"({', '.join(sorted(set(timed['model_variable'])))}) is not modelled yet; "
-            f"only {', '.join(PERIOD_VARIABLES)} rows may name one")
+            f"only {', '.join(PERIOD_VARIABLES)} rows and shares of {WHOLESALE!r} alone may name one")
 
     rows["params"] = rows["params"].map(_parse_params) if "params" in rows else [{}] * len(rows)
     return rows
@@ -781,6 +824,16 @@ def build_regimes(rows: pd.DataFrame, source: str) -> list[Regime]:
     # before any share. A share of a share is not allowed, so the order in which
     # shares are added cannot change the bill.
     billed = set(rates["component"]) | set(fixed_rows["component"])
+    # The one share a share may name: a share of the price alone (ESP's
+    # losses), computed from the price before any other share, so the order
+    # still cannot change the bill. A share may name the price itself too; a
+    # discount may name neither.
+    price_shares = shares[shares["applies_to"].map(_of_price_only).astype(bool)]
+    other_shares = shares.drop(price_shares.index)
+    of_price = set(price_shares["component"])
+    if of_price & set(other_shares["component"]):
+        raise ValueError(f"{source}: {sorted(of_price & set(other_shares['component']))} have rows that are a share "
+                         f"of the price alone and rows that are not")
     for row in multipliers.itertuples():
         if not 0.0 <= row.value <= 1.0:
             raise ValueError(
@@ -791,7 +844,8 @@ def build_regimes(rows: pd.DataFrame, source: str) -> list[Regime]:
         names = _applies_to(row.applies_to)
         if not names:
             raise ValueError(f"{source}: {row.component} has no applies_to")
-        unknown = set(names) - billed
+        known = billed if row.model_variable == MULTIPLIER else billed | of_price | {WHOLESALE}
+        unknown = set(names) - known
         if unknown:
             raise ValueError(f"{source}: {row.component} applies to unknown components {sorted(unknown)}")
 
@@ -840,18 +894,31 @@ def build_regimes(rows: pd.DataFrame, source: str) -> list[Regime]:
                 capacity_by_period={period: rate * factor
                                     for period, rate in parts.get("capacity_by_period", {}).items()},
             )
-        # A share names no other share (see `billed`), so the order they are
-        # added in does not matter. A share of rates by period is a rate by
-        # period, as a share of a rate is a rate.
-        for row in shares.itertuples():
-            of = [piece.components[name] for name in _applies_to(row.applies_to)]
+        # The shares of the price alone first (ESP's losses: 1.6 % of the
+        # price in P1, by period); no discount scales them.
+        for row in price_shares.itertuples():
             share = row.value / 100.0
-            by_period, capacity_by_period = {}, {}
+            if pd.notna(row.period):
+                piece.add(row.component, price_share_by_period={row.period: share})
+            else:
+                piece.add(row.component, price_share=share)
+        # Then the others. A share names no share but those of the price (see
+        # `billed`), so the order they are added in does not matter. A share of
+        # rates by period is a rate by period, as a share of a rate is a rate;
+        # a share of the price, or of a share of it, is a share of the price
+        # (ESP's excise: 0.77 % of the price and of the losses on it).
+        for row in other_shares.itertuples():
+            names = _applies_to(row.applies_to)
+            of = [piece.components[name] for name in names if name != WHOLESALE]
+            share = row.value / 100.0
+            by_period, capacity_by_period, price_by_period = {}, {}, {}
             for parts in of:
                 for period, rate in parts.get(BY_PERIOD, {}).items():
                     by_period[period] = by_period.get(period, 0.0) + share * rate
                 for period, rate in parts.get(CAPACITY_BY_PERIOD, {}).items():
                     capacity_by_period[period] = capacity_by_period.get(period, 0.0) + share * rate
+                for period, rate in parts.get(PRICE_SHARE_BY_PERIOD, {}).items():
+                    price_by_period[period] = price_by_period.get(period, 0.0) + share * rate
             piece.add(
                 row.component,
                 capacity=share * sum(parts["capacity_eur_per_mw_per_year"] for parts in of),
@@ -859,6 +926,8 @@ def build_regimes(rows: pd.DataFrame, source: str) -> list[Regime]:
                 fixed=share * sum(parts["fixed_eur_per_year"] for parts in of),
                 by_period=by_period,
                 capacity_by_period=capacity_by_period,
+                price_share=share * ((WHOLESALE in names) + sum(parts.get(PRICE_SHARE, 0.0) for parts in of)),
+                price_share_by_period=price_by_period,
             )
         return piece
 
@@ -933,7 +1002,12 @@ def _no_dearer(cheaper: Regime, than: Regime) -> bool:
             and cheaper.energy_eur_per_mwh <= than.energy_eur_per_mwh + tolerance
             and cheaper.fixed_eur_per_year <= than.fixed_eur_per_year + tolerance
             and below(cheaper.energy_by_period, than.energy_by_period)
-            and below(cheaper.capacity_by_period, than.capacity_by_period))
+            and below(cheaper.capacity_by_period, than.capacity_by_period)
+            # A share of the price is cheaper only where the price is positive,
+            # and Spain's falls below zero; so the shares must be the same.
+            and math.isclose(cheaper.price_share, than.price_share, abs_tol=tolerance)
+            and below(cheaper.price_share_by_period, than.price_share_by_period)
+            and below(than.price_share_by_period, cheaper.price_share_by_period))
 
 
 def _connection(rows: pd.DataFrame) -> dict:

@@ -691,11 +691,65 @@ def test_with_one_regime_every_rate_by_period_is_the_hourly_fee():
     assert regime["energy_by_period_eur_per_mwh"] == {}
 
 
-def test_a_period_on_a_share_is_not_modelled_yet():
-    """ESP's network losses: a percentage by period, of the wholesale price (step 3)."""
-    sheet = _sheet(_row("network_losses", "percent_of", 1.6, period="P1", applies_to="wholesale"))
-    with pytest.raises(NotImplementedError, match=r"a period on \['network_losses'\]"):
+def test_a_period_on_a_share_of_tariff_components_is_not_modelled_yet():
+    """Only a share of the price alone may differ by period (ESP's losses)."""
+    sheet = _sheet(_row("power_fee", "fee_eur_per_mw_per_year", 100.0),
+                   _row("surcharge", "percent_of", 1.6, period="P1", applies_to="power_fee"))
+    with pytest.raises(NotImplementedError, match=r"a period on \['surcharge'\]"):
         _tariff._select_rows(sheet, "iron_steel", "test")
+
+
+LOSSES = [1.6, 1.6, 1.6, 1.6, 1.5, 1.7]
+EXCISE = 0.766904448
+# Spain's network losses, a percentage of the price by period, and the excise:
+# a percentage of the price, of the losses on it, and of the tariff's components.
+SPANISH_PRICE = _sheet(
+    *[_row("network_losses", "percent_of", loss, period=p, applies_to="wholesale") for p, loss in zip(P, LOSSES)],
+    *[_row("electricity_fee", "fee_eur_per_mwh", rate, period=p) for p, rate in zip(P, PEAJES)],
+    _row("ancillary_services", "fee_eur_per_mwh", 15.78),
+    _row("excise", "percent_of", EXCISE, consumer="iron_steel",
+         applies_to="wholesale, network_losses, electricity_fee, ancillary_services"),
+)
+
+
+def test_the_losses_are_a_share_of_the_price_by_period_and_the_excise_one_of_the_price_and_the_losses():
+    (regime,) = _regimes(SPANISH_PRICE)
+    losses = regime.components["network_losses"]
+    assert losses[_tariff.PRICE_SHARE_BY_PERIOD] == pytest.approx({p: loss / 100 for p, loss in zip(P, LOSSES)})
+    excise = regime.components["excise"]
+    share = EXCISE / 100
+    # On the price itself, flat; on the losses, by period; on the tariff's rates, as a rate.
+    assert excise[_tariff.PRICE_SHARE] == pytest.approx(share)
+    assert excise[_tariff.PRICE_SHARE_BY_PERIOD] == pytest.approx({p: share * loss / 100 for p, loss in zip(P, LOSSES)})
+    assert excise["energy_eur_per_mwh"] == pytest.approx(share * 15.78)
+    assert excise[_tariff.BY_PERIOD] == pytest.approx({p: share * rate for p, rate in zip(P, PEAJES)})
+    # In an hour of P6 at 80 €/MWh: 1.7 % losses, and 0.77 % of price and losses.
+    p6 = regime.price_share + regime.price_share_by_period["P6"]
+    assert 80 * p6 == pytest.approx(80 * 0.017 + share * 80 * 1.017)
+
+
+def test_the_price_shares_survive_the_regime_dict_unrounded():
+    (regime,) = _regimes(SPANISH_PRICE)
+    written = regime.to_dict()
+    share = EXCISE / 100
+    assert written[_tariff.PRICE_SHARE_BY_PERIOD]["P6"] == pytest.approx(0.017 + share * 0.017, rel=1e-9)
+    assert written["components"]["excise"][_tariff.PRICE_SHARE_BY_PERIOD]["P6"] == pytest.approx(
+        share * 0.017, rel=1e-9)
+
+
+def test_a_share_of_a_share_of_anything_but_the_price_is_still_refused():
+    sheet = _sheet(_row("power_fee", "fee_eur_per_mw_per_year", 100.0),
+                   _row("pension", "percent_of", 5.0, applies_to="power_fee"),
+                   _row("tax", "percent_of", 1.0, applies_to="pension"))
+    with pytest.raises(ValueError, match=r"tax applies to unknown components \['pension'\]"):
+        _regimes(sheet)
+
+
+def test_a_discount_on_the_price_is_refused():
+    sheet = _sheet(_row("power_fee", "fee_eur_per_mw_per_year", 100.0),
+                   _row("rebate", "multiplier", 0.5, applies_to="wholesale"))
+    with pytest.raises(ValueError, match=r"rebate applies to unknown components \['wholesale'\]"):
+        _regimes(sheet)
 
 
 POWER_PEAJES = [6606.205, 3935.625, 987.554, 686.109, 20.376, 13.971]
