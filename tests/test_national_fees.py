@@ -417,3 +417,48 @@ def test_a_dear_periods_power_rate_lowers_the_power_contracted_for_it():
             < cheap.generators_t.p["grid_import"][mornings].max())
     dear_power = dear_outcome["meters"]["grid_import"]["contracted_power"]["mw"]
     assert dear_power["morning"] < dear_power["afternoon"]
+
+
+# Shares of the market price, as Spain's network losses (a percentage by
+# period) and the excise on the price, the losses and a tariff rate.
+LOSS = {"morning": 1.6, "afternoon": 1.7}
+EXCISE_SHARE = 0.766904448
+
+
+def _price_share_area() -> national_fees.Area:
+    sheet = _sheet(
+        *[_row("network_losses", "percent_of", loss, period=period, applies_to="wholesale")
+          for period, loss in LOSS.items()],
+        _row("electricity_fee", "fee_eur_per_mwh", 2.0),
+        _row("excise", "percent_of", EXCISE_SHARE, applies_to="wholesale, network_losses, electricity_fee"),
+    )
+    charges = {"area": "DEU", "source": "test", "consumer": "iron_steel", "national_terms": {},
+               "period_calendar": HALVES, **_tariff._consumer_charges(sheet, "iron_steel", "test")}
+    table, metadata = _tariff.charges_frame(charges, INDEX)
+    return national_fees.Area("DEU", metadata, table[_tariff.FEE_COLUMN], None, table[_tariff.PERIOD_COLUMN])
+
+
+def test_shares_of_the_price_bill_each_hours_price_on_its_import():
+    n, outcome = _solve(area=_price_share_area())
+    bill = outcome["meters"]["grid_import"]
+    weighted = n.generators_t.p["grid_import"] * n.snapshot_weightings["objective"]
+    loss = pd.Series(np.where(INDEX.hour < 12, LOSS["morning"], LOSS["afternoon"]) / 100, index=INDEX)
+    share = EXCISE_SHARE / 100
+    # A component can have two lines: the excise on the flat rate is charged
+    # alike in every regime and is in the hourly fee, its share of the price in the regime.
+    lines = {}
+    for line in bill["charges"]:
+        lines[line["component"]] = lines.get(line["component"], 0.0) + line["eur_per_year"]
+    assert lines["network_losses"] == pytest.approx(float((weighted * PRICE * loss).sum()))
+    assert lines["excise"] == pytest.approx(float((weighted * share * (PRICE * (1 + loss) + 2.0)).sum()))
+    assert bill["bill_eur_per_year"] == pytest.approx(sum(lines.values()))
+    # The shares are in the import's hourly cost, so the kept cost and the
+    # report's total add up, and the report's €/MWh on top of the price holds them.
+    outside = national_fees.outside_network_costs_eur_per_year(outcome)
+    assert _network_costs(n) + outside == pytest.approx(_kept_total(outcome), rel=1e-9)
+    on_top = (bill["hourly_fee_eur_per_mwh"] + bill["energy_eur_per_mwh"]) * bill["energy_mwh_per_year"]
+    assert on_top == pytest.approx(bill["bill_eur_per_year"])
+    run = {"run": "DEU", "origin": "DEU", "destination": "DEU", "route": "h2-dri-eaf",
+           "start_date": "20250301", "end_date": "20250302"}
+    summary = extract_summary(n, "national", run, TEMPLATE)
+    assert summary["total_annual_cost_meur"] * 1e6 == pytest.approx(_kept_total(outcome), rel=1e-9)

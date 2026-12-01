@@ -172,7 +172,8 @@ def apply_regime(n: pypsa.Network, meter: Meter, regime: dict, grid_cfg: dict) -
     imported: the market price, the hourly fee column (what every regime charges
     alike), the capacity tax in its peak hours (`capacity_tax_per_mwh`) and the
     regime's own energy rate on top, flat and, for a tariff with periods, each
-    hour at its period's rate (`regime_energy_per_mwh`).
+    hour at its period's rate (`regime_energy_per_mwh`), and the regime's
+    shares of the price, as a fraction of each hour's price (`regime_price_share`).
     """
     fee = meter.area.fee.reindex(n.snapshots)
     if fee.isna().any():
@@ -182,8 +183,26 @@ def apply_regime(n: pypsa.Network, meter: Meter, regime: dict, grid_cfg: dict) -
         connection_annuity(grid_cfg, meter.wacc) * float(meter.area.charges["connection"]["capex_eur_per_mw"])
         + p_nom_capacity_eur_per_mw_per_year(meter, regime)
     )
-    n.generators_t.marginal_cost[meter.name] = (meter.price + fee + capacity_tax_per_mwh(n, meter)
+    price = meter.price.reindex(n.snapshots)
+    n.generators_t.marginal_cost[meter.name] = (price * (1.0 + regime_price_share(n, meter, regime))
+                                                + fee + capacity_tax_per_mwh(n, meter)
                                                 + regime_energy_per_mwh(n, meter, regime))
+
+
+def regime_price_share(n: pypsa.Network, meter: Meter, regime: dict) -> pd.Series:
+    """The fraction of each hour's market price the regime charges on top, hour by hour.
+
+    ESP: the network losses, 1.5–1.7 % of the price by period (the energy
+    bought on top of what the meter records), and the excise on the price and
+    on the losses, 0.77 % × (1 + loss). A fraction of a price the run knows,
+    so still a €/MWh per hour and linear in the import; the price may be
+    negative, and so may the charge then be.
+    """
+    flat = pd.Series(float(regime.get(_tariff.PRICE_SHARE) or 0.0), index=n.snapshots)
+    by_period = regime.get(_tariff.PRICE_SHARE_BY_PERIOD) or {}
+    if not by_period:
+        return flat
+    return flat + _tariff.hourly_by_period(by_period, run_periods(n, meter), meter.area.area)
 
 
 def p_nom_capacity_eur_per_mw_per_year(meter: Meter, regime: dict) -> float:
@@ -559,6 +578,19 @@ def _meter_outcome(n: pypsa.Network, meter: Meter, regime: dict, grid_cfg: dict)
         """€/yr of rates by period on the import in each period's hours."""
         return sum(float(rate) * energy_in.get(period, 0.0) for period, rate in (rates or {}).items())
 
+    # What the import cost at the market price, in all and by period, for the
+    # shares of the price (ESP's losses and the excise on them).
+    paid = weighted * meter.price.reindex(n.snapshots)
+    paid_total = float(paid.sum())
+    paid_in = ({} if periods is None
+               else {str(period): float(eur) for period, eur in paid.groupby(periods.to_numpy()).sum().items()})
+
+    def on_price(parts: dict) -> float:
+        """€/yr of a component's shares of the price on what the import cost at it."""
+        return (float(parts.get(_tariff.PRICE_SHARE, 0.0)) * paid_total
+                + sum(float(share) * paid_in.get(period, 0.0)
+                      for period, share in (parts.get(_tariff.PRICE_SHARE_BY_PERIOD) or {}).items()))
+
     # The power contracted for each tariff period (ESP), and what its rates
     # came to: the top period's on p_nom, in the network's capital cost; the
     # others' in no network cost, for the report.
@@ -586,13 +618,16 @@ def _meter_outcome(n: pypsa.Network, meter: Meter, regime: dict, grid_cfg: dict)
                                        + per_period(parts.get(_tariff.BY_PERIOD))
                                        + (on_contracted(parts.get(_tariff.CAPACITY_BY_PERIOD))
                                           if contracted else 0.0)
+                                       + on_price(parts)
                                        + parts.get("fixed_eur_per_year", 0.0))})
     # The €/MWh on top of the market price, averaged over what the plant
     # imported: a time-of-use rate weighs each period by the energy drawn in it.
     hourly_mean = float(hourly["eur_per_mwh"]) + (
         per_period(hourly.get("eur_per_mwh_by_period")) / energy if energy > 0 else 0.0)
+    # The shares of the price are part of the regime's own €/MWh on top.
     regime_mean = float(regime["energy_eur_per_mwh"]) + (
-        per_period(regime.get("energy_by_period_eur_per_mwh")) / energy if energy > 0 else 0.0)
+        (per_period(regime.get("energy_by_period_eur_per_mwh")) + on_price(regime)) / energy
+        if energy > 0 else 0.0)
     connection = charges["connection"]
     annuity = connection_annuity(grid_cfg, meter.wacc)
     # The capacity tax: rate × the average import over the peak hours, the
