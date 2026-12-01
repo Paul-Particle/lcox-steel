@@ -845,3 +845,69 @@ def test_a_tariff_without_power_rates_by_period_needs_no_order(tmp_path):
     path = tmp_path / "ESP.xlsx"
     _write_spanish(path, SPANISH_CALENDAR["periods"])
     assert _tariff.build_charges(path, "ESP")[_tariff.CONTRACTED_POWER_ORDER] is None
+
+
+# -- Floors (min_eur_per_mwh): ESP's cargos after the discount and its steel
+# excise, each at least 0.5 €/MWh imported.
+
+SPANISH_FLOORS = _sheet(
+    *[_row("system_charges_electricity_fee", "fee_eur_per_mwh", rate, period=p) for p, rate in zip(P, CARGOS)],
+    _row("ancillary_services", "fee_eur_per_mwh", 15.78),
+    _row("system_charges_discount", "multiplier", 0.487875, e_min=1000, offpeak=(0.46, NA), consumer="iron_steel",
+         applies_to="system_charges_electricity_fee", params="min_eur_per_mwh=0.5"),
+    _row("excise", "percent_of", EXCISE, consumer="iron_steel",
+         applies_to="system_charges_electricity_fee, ancillary_services", params="min_eur_per_mwh=0.5"),
+)
+
+
+def test_each_regime_carries_the_floors_that_hold_in_it():
+    regimes = {regime.name: regime for regime in _regimes(SPANISH_FLOORS)}
+    excise_floor = {"name": "excise", "components": ["excise"], "min_eur_per_mwh": 0.5, "surcharges": {}}
+    # The excise's floor holds in every regime, the cargos' only with the discount,
+    # and the excise is charged on the cargos' top-up too.
+    assert regimes["h0-"].floors == [excise_floor]
+    assert regimes["system_charges_discount_h0-_e1000-_op0.46-"].floors == [
+        {"name": "system_charges_discount", "components": ["system_charges_electricity_fee"],
+         "min_eur_per_mwh": 0.5, "surcharges": {"excise": pytest.approx(EXCISE / 100)}},
+        excise_floor]
+
+
+def test_a_discount_with_a_floor_does_not_replace_its_base_regime():
+    """The floor can make the discounted regime the dearer one."""
+    sheet = _sheet(_row("fee", "fee_eur_per_mwh", 1.0),
+                   _row("rebate", "multiplier", 0.1, applies_to="fee", params="min_eur_per_mwh=0.5"))
+    assert [regime.name for regime in _regimes(sheet)] == ["h0-", "rebate_h0-_e1000-"]
+
+
+def test_a_floor_on_a_rate_is_refused():
+    sheet = _sheet(_row("fee", "fee_eur_per_mwh", 1.0),
+                   _row("tax", "percent_of", 1.0, applies_to="fee"),
+                   _row("other", "fee_eur_per_mwh", 1.0, params="min_eur_per_mwh=0.5"))
+    sheet["params"] = sheet["params"].astype(object)
+    with pytest.raises(ValueError, match="only a discount or a share"):
+        _regimes(sheet)
+
+
+def test_a_share_on_part_of_a_floored_discount_is_refused():
+    sheet = _sheet(_row("fee_a", "fee_eur_per_mwh", 1.0), _row("fee_b", "fee_eur_per_mwh", 1.0),
+                   _row("rebate", "multiplier", 0.5, applies_to="fee_a, fee_b", params="min_eur_per_mwh=0.5"),
+                   _row("tax", "percent_of", 1.0, applies_to="fee_a"))
+    with pytest.raises(NotImplementedError, match="part of the components"):
+        _regimes(sheet)
+
+
+def test_a_component_alike_in_every_regime_flat_and_by_period_moves_its_flat_rate():
+    """ESP's excise for a standard consumer: one regime, so all of it is alike;
+    its share of grid stability moves to the hourly fee, its share of the peajes stays by period."""
+    sheet = _sheet(*[_row("electricity_fee", "fee_eur_per_mwh", rate, period=p) for p, rate in zip(P, PEAJES)],
+                   _row("ancillary_services", "fee_eur_per_mwh", 15.78),
+                   _row("excise", "percent_of", 5.0, applies_to="electricity_fee, ancillary_services"))
+    index = pd.date_range("2025-01-07", periods=24, freq="h")
+    charges = {"area": "ESP", "source": "test", "period_calendar": SPANISH_CALENDAR,
+               **_tariff._consumer_charges(sheet, "iron_steel", "test")}
+    table, metadata = _tariff.charges_frame(charges, index)
+    assert metadata["hourly_fee"]["components"]["excise"] == pytest.approx(0.05 * 15.78)
+    (regime,) = metadata["grid"]["regimes"]
+    assert regime["components"]["excise"][_tariff.BY_PERIOD] == pytest.approx(
+        {p: 0.05 * rate for p, rate in zip(P, PEAJES)})
+    assert regime["energy_by_period_eur_per_mwh"] == pytest.approx({p: 0.05 * rate for p, rate in zip(P, PEAJES)})
