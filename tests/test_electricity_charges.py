@@ -691,10 +691,45 @@ def test_with_one_regime_every_rate_by_period_is_the_hourly_fee():
     assert regime["energy_by_period_eur_per_mwh"] == {}
 
 
-def test_a_period_on_a_power_rate_is_not_modelled_yet():
-    sheet = _sheet(_row("power_fee", "fee_eur_per_mw_per_year", 6606.205, period="P1"))
-    with pytest.raises(NotImplementedError, match=r"a period on \['power_fee'\]"):
+def test_a_period_on_a_share_is_not_modelled_yet():
+    """ESP's network losses: a percentage by period, of the wholesale price (step 3)."""
+    sheet = _sheet(_row("network_losses", "percent_of", 1.6, period="P1", applies_to="wholesale"))
+    with pytest.raises(NotImplementedError, match=r"a period on \['network_losses'\]"):
         _tariff._select_rows(sheet, "iron_steel", "test")
+
+
+POWER_PEAJES = [6606.205, 3935.625, 987.554, 686.109, 20.376, 13.971]
+POWER_CARGOS = [1299.24, 650.162, 472.451, 472.451, 472.451, 216.54]
+# Spain's power rates by period, the peajes' and the cargos', with the cargos
+# discount scaling the cargos' power rates as well as their energy rates.
+SPANISH_POWER = _sheet(
+    *[_row("power_fee", "fee_eur_per_mw_per_year", rate, period=p) for p, rate in zip(P, POWER_PEAJES)],
+    *[_row("system_charges_power_fee", "fee_eur_per_mw_per_year", rate, period=p)
+      for p, rate in zip(P, POWER_CARGOS)],
+    *[_row("system_charges_electricity_fee", "fee_eur_per_mwh", rate, period=p) for p, rate in zip(P, CARGOS)],
+    _row("system_charges_discount", "multiplier", 0.487875, e_min=1000, offpeak=(0.46, NA), consumer="iron_steel",
+         applies_to="system_charges_power_fee, system_charges_electricity_fee"),
+)
+
+
+def test_power_rates_by_period_are_carried_by_period_and_the_discount_scales_them():
+    regimes = {regime.name: regime for regime in _regimes(SPANISH_POWER)}
+    base = regimes["h0-"]
+    discounted = regimes["system_charges_discount_h0-_e1000-_op0.46-"]
+    for p, peaje, cargo in zip(P, POWER_PEAJES, POWER_CARGOS):
+        assert base.capacity_by_period[p] == pytest.approx(peaje + cargo)
+        assert discounted.capacity_by_period[p] == pytest.approx(peaje + 0.487875 * cargo)
+    # None of it is on p_nom as a flat rate, and none of it is energy.
+    assert base.capacity_eur_per_mw_per_year == 0
+    assert base.components["power_fee"][_tariff.CAPACITY_BY_PERIOD] == dict(zip(P, POWER_PEAJES))
+    assert _tariff.BY_PERIOD not in base.components["power_fee"]
+
+
+def test_a_component_mixing_power_and_energy_rates_by_period_is_refused():
+    sheet = _sheet(_row("peaje", "fee_eur_per_mw_per_year", 6606.205, period="P1"),
+                   _row("peaje", "fee_eur_per_mwh", 8.427, period="P2"))
+    with pytest.raises(ValueError, match="rows by period mix"):
+        _regimes(sheet)
 
 
 def test_a_component_with_and_without_periods_is_refused():
@@ -704,14 +739,17 @@ def test_a_component_with_and_without_periods_is_refused():
         _regimes(sheet)
 
 
-def _write_spanish(path, periods_rows):
-    sheet = SPANISH.assign(national_term=NA)
-    settings = pd.DataFrame({"name": ["timezone"], "value": ["Europe/Madrid"]})
+def _write_spanish(path, periods_rows, sheet=SPANISH, order=None):
+    sheet = sheet.assign(national_term=NA)
+    settings = pd.DataFrame({"name": ["timezone", _tariff.CONTRACTED_POWER_ORDER],
+                             "value": ["Europe/Madrid", order]})
     holidays = pd.DataFrame({"date": pd.to_datetime(SPANISH_CALENDAR["holidays"]), "name": "holiday"})
     periods = pd.DataFrame([{"period": row["period"],
                              "months": ", ".join(str(m) for m in row["months"]),
                              "daytypes": "|".join(row["daytypes"]),
-                             "hour_from": row["hour_from"], "hour_to": row["hour_to"]} for row in periods_rows])
+                             "hour_from": row["hour_from"], "hour_to": row["hour_to"],
+                             # as ESP.xlsx: P6 counts for the cargos discount's 46 % condition
+                             "offpeak_weight": 1.0 if row["period"] == "P6" else 0.0} for row in periods_rows])
     with pd.ExcelWriter(path) as writer:
         sheet.to_excel(writer, sheet_name="tariff", index=False)
         settings.to_excel(writer, sheet_name="settings", index=False)
@@ -733,3 +771,23 @@ def test_a_period_the_calendar_has_no_hours_for_is_refused(tmp_path):
                           for row in SPANISH_CALENDAR["periods"]])
     with pytest.raises(ValueError, match=r"names periods \['P1'\] that the periods sheet has no hours for"):
         _tariff.build_charges(path, "ESP")
+
+
+def test_power_rates_by_period_need_the_order_the_contracted_powers_rise_in(tmp_path):
+    path = tmp_path / "ESP.xlsx"
+    _write_spanish(path, SPANISH_CALENDAR["periods"], sheet=SPANISH_POWER)
+    with pytest.raises(ValueError, match="no contracted_power_order"):
+        _tariff.build_charges(path, "ESP")
+    _write_spanish(path, SPANISH_CALENDAR["periods"], sheet=SPANISH_POWER, order="P1, P2, P3, P4, P6")
+    with pytest.raises(ValueError, match="must name each period of the periods sheet once"):
+        _tariff.build_charges(path, "ESP")
+    _write_spanish(path, SPANISH_CALENDAR["periods"], sheet=SPANISH_POWER, order="P1, P2, P3, P4, P5, P6")
+    charges = _tariff.build_charges(path, "ESP")
+    assert charges[_tariff.CONTRACTED_POWER_ORDER] == P
+    assert _tariff.for_consumer(charges, "iron_steel")[_tariff.CONTRACTED_POWER_ORDER] == P
+
+
+def test_a_tariff_without_power_rates_by_period_needs_no_order(tmp_path):
+    path = tmp_path / "ESP.xlsx"
+    _write_spanish(path, SPANISH_CALENDAR["periods"])
+    assert _tariff.build_charges(path, "ESP")[_tariff.CONTRACTED_POWER_ORDER] is None

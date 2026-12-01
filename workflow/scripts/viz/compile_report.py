@@ -486,13 +486,16 @@ def _national_bill(n: pypsa.Network, generator: str) -> dict | None:
     return ((n.meta.get("national_charges") or {}).get("meters") or {}).get(generator)
 
 
-def _outside_network(n: pypsa.Network, generator: str) -> tuple[float, float]:
+def _outside_network(n: pypsa.Network, generator: str) -> tuple[float, float, float]:
     """A connection's yearly costs in no network cost: (the regime's fixed €/yr,
-    the connection's fixed one-off sum per year). Both zero without a national bill."""
+    the connection's fixed one-off sum per year, the power rates on what it
+    contracted below the top tariff period: ESP's P1 to P5). All zero without
+    a national bill."""
     bill = _national_bill(n, generator)
     if bill is None:
-        return 0.0, 0.0
-    return float(bill["fixed_eur_per_year"]), float(bill["connection"]["lump_sum_eur_per_year"])
+        return 0.0, 0.0, 0.0
+    return (float(bill["fixed_eur_per_year"]), float(bill["connection"]["lump_sum_eur_per_year"]),
+            float((bill.get("contracted_power") or {}).get("eur_per_year_outside_network") or 0.0))
 
 
 def _consumption_charge(n: pypsa.Network, side: str) -> float:
@@ -801,22 +804,25 @@ def _leaf_breakdown(
     # connection's fixed one-off sum is connection capex.
     def split_connection(generator: str, wacc: float, group_total: float, prefix: str) -> None:
         connection = generator_capital(generator)
-        fixed, lump_sum = _outside_network(n, generator)
+        fixed, lump_sum, contracted = _outside_network(n, generator)
         if connection:
             annual_capex, yearly_fee = _connection_rates(n, generator, grid_cfg, wacc)
             fee_share = yearly_fee / (annual_capex + yearly_fee) if (annual_capex + yearly_fee) else 0.0
             leaves[f"{prefix}_capacity_fee"] = connection * fee_share
             leaves[f"{prefix}_connection_capex"] = connection * (1.0 - fee_share)
         leaves[f"{prefix}_connection_capex"] += lump_sum
+        # ESP's power rates on what was contracted below P6 are capacity fees too.
+        leaves[f"{prefix}_capacity_fee"] += contracted
         bill = _national_bill(n, generator)
         if bill is not None:
             leaves[f"{prefix}_fee"] = (float(bill["bill_eur_per_year"])
-                                       - float(bill["capacity_eur_per_mw_per_year"]) * float(bill["p_nom_mw"]))
+                                       - float(bill["capacity_eur_per_mw_per_year"]) * float(bill["p_nom_mw"])
+                                       - contracted)
         else:
             mwh = (float(n.generators_t.p[generator].sum()) * annual_scale
                    if generator in n.generators.index else 0.0)
             leaves[f"{prefix}_fee"] = mwh * float(grid_cfg["fee_eur_per_mwh"]) + fixed
-        leaves[f"{prefix}_market"] = (group_total - connection - lump_sum - leaves[f"{prefix}_fee"])
+        leaves[f"{prefix}_market"] = (group_total - connection - lump_sum - contracted - leaves[f"{prefix}_fee"])
 
     split_connection("grid_import", origin_wacc, breakdown["grid"], "grid")
     split_connection("destination_supply", assumptions["finance"]["destination_wacc"],
@@ -1279,8 +1285,8 @@ def extract_summary(
             # A national run's fixed €/yr is billed with the energy, the
             # connection's fixed sum with the connection, so the parts close on
             # the `grid` group.
-            fixed, lump_sum = _outside_network(n, "grid_import")
-            grid_conn += lump_sum
+            fixed, lump_sum, contracted = _outside_network(n, "grid_import")
+            grid_conn += lump_sum + contracted
             grid_energy += fixed
             grid_mwh = float(n.generators_t.p["grid_import"].sum()) * annual_scale
 
