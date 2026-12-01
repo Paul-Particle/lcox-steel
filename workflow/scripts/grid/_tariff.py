@@ -58,7 +58,9 @@ Where the regimes come from, in the tariff sheet's terms:
   a discount scales; a group name is not enough. Each adds regimes next to the
   base bands rather than replacing them. A discount may overlap its base band
   because the cheapest regime wins; that is why multipliers above 1 are
-  refused.
+  refused. A discount that holds in the whole of its base regime's box (ESP's
+  cargos discount from 1 GWh, the import every regime assumes) replaces it,
+  as the base regime could never win.
 * **off-peak share** — a discount may also hold only for a range of the
   plant's off-peak share, its `offpeak_min`/`offpeak_max` (the French TURPE
   reduction for anti-cyclical sites: one factor from 44 % off-peak, another
@@ -76,6 +78,20 @@ Where the regimes come from, in the tariff sheet's terms:
   CTA: 5 % of the metering, customer management and second-feed fees after
   the TURPE reduction). A share takes the shape of what it is a share of: of a
   €/yr fee it is €/yr, of a rate it is a rate.
+
+* **tariff periods** — rate rows with a `period` (ESP's P1–P6), the hours of
+  which the workbook's `periods` sheet gives (see read_period_calendar). So
+  far only €/MWh rows may name one: a component then has one rate per
+  period, charged on the import in that period's hours. That is linear in the
+  hourly import, so it cuts no regime: a regime carries the rates by period
+  next to its flat €/MWh (`energy_by_period`), a discount scales them and a
+  share of them is a rate by period too. Where a component's rates by period
+  are the same in every regime (ESP's peajes energy rates), they go into the
+  parquet's hourly fee column, each hour at its period's rate; where a
+  discount makes them differ (ESP's cargos energy rates), they stay in the
+  regimes and the solve prices each hour from the parquet's period column.
+  Per-period power rates, with their contracted power per period, are not
+  modelled yet.
 
 What stays out of the regimes:
 
@@ -124,6 +140,8 @@ PERCENT_OF = "percent_of"  # a percentage of other rows, after any discount (the
 CONSUMPTION = "consumption_eur_per_mwh"  # per MWh consumed, own renewables included
 PEAK_IMPORT = "peak_import_eur_per_mw_per_year"  # per MW imported on average in the peak hours (the French capacity tax)
 CONNECTION = ("connection_capex_eur", "connection_capex_eur_per_mw")  # paid once for the connection
+# The key a component's €/MWh by tariff period sits under, in a regime and in the hourly fee.
+BY_PERIOD = "energy_eur_per_mwh_by_period"
 
 # The unit the `unit` column must give for each model_variable. A check, not a
 # conversion: the workbook converts to these units itself, and a row in any
@@ -140,14 +158,17 @@ UNITS = {
     "connection_capex_eur": "EUR",
     "connection_capex_eur_per_mw": "EUR/MW",
 }
-# Columns whose meaning the regimes do not cover yet; FRA and ESP will need them.
-# A workbook may have them, empty: only a row that fills one is refused, so it
-# is not read as if its time window were not there.
-UNSUPPORTED_COLUMNS = ("period",)
-# The calendar sheets (see read_offpeak_calendar, read_peak_calendar). The day types a
-# period row may name: a public holiday is a holiday whatever weekday it falls
-# on, any other Saturday or Sunday a weekend, every other day a weekday.
-OFFPEAK_PERIODS_SHEET, PEAK_PERIODS_SHEET = "offpeak_periods", "peak_periods"
+# What the `period` column can hold a rate for so far: a €/MWh, charged on the
+# import in that period's hours (see read_period_calendar). A row of any other
+# model_variable that fills it is refused rather than read as if its time
+# window were not there; ESP's per-period power rates, losses and shares wait
+# for it.
+PERIOD_VARIABLES = (ENERGY,)
+# The calendar sheets (see read_offpeak_calendar, read_peak_calendar,
+# read_period_calendar). The day types a period row may name: a public holiday
+# is a holiday whatever weekday it falls on, any other Saturday or Sunday a
+# weekend, every other day a weekday.
+OFFPEAK_PERIODS_SHEET, PEAK_PERIODS_SHEET, PERIODS_SHEET = "offpeak_periods", "peak_periods", "periods"
 HOLIDAYS_SHEET, SETTINGS_SHEET = "holidays", "settings"
 DAYTYPES = ("weekday", "weekend", "holiday")
 # The keys the `params` column may hold (see _parse_params).
@@ -174,14 +195,18 @@ class Regime:
     capacity_eur_per_mw_per_year: float = 0.0
     energy_eur_per_mwh: float = 0.0
     fixed_eur_per_year: float = 0.0
+    # €/MWh on the import in each tariff period's hours, on top of energy_eur_per_mwh
+    # (ESP's peajes and cargos energy rates: P1 to P6); empty for a tariff without periods.
+    energy_by_period: dict = field(default_factory=dict)
     components: dict = field(default_factory=dict)
 
-    def add(self, component: str, capacity=0.0, energy=0.0, fixed=0.0) -> None:
+    def add(self, component: str, capacity=0.0, energy=0.0, fixed=0.0, by_period=None) -> None:
         """Add one component's rates to the regime.
 
         The totals are what the solve prices; `components` keeps the same
         numbers by component, for the report's list of charges. Both grow
         together here, so the components always add up to the totals.
+        `by_period` is a €/MWh for each period the component names.
         """
         self.capacity_eur_per_mw_per_year += capacity
         self.energy_eur_per_mwh += energy
@@ -193,13 +218,24 @@ class Regime:
         entry["capacity_eur_per_mw_per_year"] += capacity
         entry["energy_eur_per_mwh"] += energy
         entry["fixed_eur_per_year"] += fixed
+        for period, rate in (by_period or {}).items():
+            self.energy_by_period[period] = self.energy_by_period.get(period, 0.0) + rate
+            own = entry.setdefault(BY_PERIOD, {})
+            own[period] = own.get(period, 0.0) + rate
 
     def to_dict(self) -> dict:
-        # Drop components that add nothing, so the YAML shows what is billed.
+        # Drop components that add nothing, so the YAML shows what is billed. A
+        # component's rates by period are kept whole when any is not zero (ESP's
+        # capacity payments charge nothing in P6, and say so).
+        def billed(value) -> bool:
+            return any(rate != 0.0 for rate in value.values()) if isinstance(value, dict) else value != 0.0
+
         components = {
-            name: {key: _num(value) for key, value in parts.items() if value != 0.0}
+            name: {key: ({period: _num(rate) for period, rate in value.items()} if isinstance(value, dict)
+                         else _num(value))
+                   for key, value in parts.items() if billed(value)}
             for name, parts in self.components.items()
-            if any(value != 0.0 for value in parts.values())
+            if any(billed(value) for value in parts.values())
         }
         return {
             "name": self.name,
@@ -212,6 +248,7 @@ class Regime:
             "capacity_eur_per_mw_per_year": _num(self.capacity_eur_per_mw_per_year),
             "energy_eur_per_mwh": _num(self.energy_eur_per_mwh),
             "fixed_eur_per_year": _num(self.fixed_eur_per_year),
+            "energy_by_period_eur_per_mwh": {period: _num(rate) for period, rate in self.energy_by_period.items()},
             "components": components,
         }
 
@@ -319,7 +356,7 @@ def _calendar_rows(sheets: dict, sheet: str) -> pd.DataFrame | None:
 
 
 def read_offpeak_calendar(path: Path, sheets: dict | None = None) -> dict | None:
-    """The workbook's off-peak calendar, or None for a workbook without an `offpeak_periods` sheet.
+    """The workbook's off-peak calendar, or None for a workbook without one.
 
     The `offpeak_periods` sheet cuts every hour of the year into periods, each
     row one stretch of local clock hours (hour_from ≤ hour < hour_to) on some
@@ -328,19 +365,35 @@ def read_offpeak_calendar(path: Path, sheets: dict | None = None) -> dict | None
     offpeak_high at 0.5, offpeak_low at 1, day at 0. The `holidays` sheet lists
     the public holidays, which are their own day type; the `settings` sheet's
     `timezone` the clock the hours are in.
+
+    A workbook whose tariff periods are its off-peak hours gives the weights
+    in its `periods` sheet instead, in an `offpeak_weight` column: ESP's
+    cargos discount needs at least 46 % of the consumption in P6, so P6 weighs
+    1 and P1–P5 weigh 0. A workbook giving weights in both sheets is refused,
+    as it would be unclear which count.
     """
     source = str(path)
     sheets = sheets if sheets is not None else pd.read_excel(path, sheet_name=None)
     periods = _calendar_rows(sheets, OFFPEAK_PERIODS_SHEET)
+    sheet = OFFPEAK_PERIODS_SHEET
+    tariff_periods = _calendar_rows(sheets, PERIODS_SHEET)
+    weighted = tariff_periods is not None and "offpeak_weight" in tariff_periods \
+        and tariff_periods["offpeak_weight"].notna().any()
+    if weighted:
+        if periods is not None:
+            raise ValueError(f"{source}: both the {OFFPEAK_PERIODS_SHEET} and the {PERIODS_SHEET} sheet give "
+                             f"offpeak_weight; give them in one")
+        periods, sheet = tariff_periods, PERIODS_SHEET
     if periods is None:
         return None
     rows = []
     for row in periods.itertuples():
         if pd.isna(row.offpeak_weight):
-            raise ValueError(f"{source}: period {row.period!r} has no offpeak_weight (0 for hours that are not off-peak)")
-        rows.append({"period": str(row.period), **_hours(row, OFFPEAK_PERIODS_SHEET, repr(row.period), source),
+            raise ValueError(f"{source}: period {row.period!r} of the {sheet} sheet has no offpeak_weight "
+                             f"(0 for hours that are not off-peak)")
+        rows.append({"period": str(row.period).strip(), **_hours(row, sheet, repr(row.period), source),
                      "offpeak_weight": float(row.offpeak_weight)})
-    return {**_clock(sheets, OFFPEAK_PERIODS_SHEET, source), "periods": rows}
+    return {**_clock(sheets, sheet, source), "periods": rows}
 
 
 def read_peak_calendar(path: Path, sheets: dict | None = None) -> dict | None:
@@ -405,29 +458,65 @@ def _in(hours: dict, local: pd.DatetimeIndex, daytype: pd.Series, months) -> np.
             & (local.hour >= hours["hour_from"]) & (local.hour < hours["hour_to"]))
 
 
-def offpeak_weights(calendar: dict, index: pd.DatetimeIndex, source: str = "") -> pd.Series:
-    """The weight each hour of `index` counts at in the off-peak share.
+def _row_of_each_hour(calendar: dict, index: pd.DatetimeIndex, sheet: str, source: str) -> np.ndarray:
+    """For each hour of `index`, the position of the one calendar row it falls in.
 
-    Each hour is read on the calendar's local clock (Paris for FRA, with its
-    daylight saving; see `_local_days`) and must fall in exactly one row of
-    the offpeak_periods sheet; a gap or an overlap stops the rule rather than
-    count an hour wrong.
+    Each hour is read on the calendar's local clock (Paris for FRA, Madrid for
+    ESP, with their daylight saving; see `_local_days`) and must fall in
+    exactly one row of the sheet; a gap or an overlap stops the rule rather
+    than count an hour wrong.
     """
     local, daytype = _local_days(calendar, index, source)
-    weight = pd.Series(0.0, index=index)
-    matches = pd.Series(0, index=index)
-    for row in calendar["periods"]:
+    position = np.full(len(index), -1)
+    matches = np.zeros(len(index), dtype=int)
+    for number, row in enumerate(calendar["periods"]):
         hit = _in(row, local, daytype, row["months"])
-        weight[hit] = row["offpeak_weight"]
+        position[hit] = number
         matches[hit] += 1
-    for count, what in ((0, "no period"), (2, "more than one period")):
-        wrong = matches[matches == count] if count == 0 else matches[matches >= count]
-        if not wrong.empty:
-            first = local[matches.index.get_loc(wrong.index[0])]
-            raise ValueError(f"{source}: {len(wrong)} hours fall in {what} of the {OFFPEAK_PERIODS_SHEET} sheet, "
+    for wrong, what in ((matches == 0, "no period"), (matches >= 2, "more than one period")):
+        if wrong.any():
+            first = local[int(np.argmax(wrong))]
+            raise ValueError(f"{source}: {int(wrong.sum())} hours fall in {what} of the {sheet} sheet, "
                              f"the first {first:%Y-%m-%d %H:%M} local time")
-    weight.index.name = "time"
-    return weight
+    return position
+
+
+def offpeak_weights(calendar: dict, index: pd.DatetimeIndex, source: str = "") -> pd.Series:
+    """The weight each hour of `index` counts at in the off-peak share."""
+    position = _row_of_each_hour(calendar, index, OFFPEAK_PERIODS_SHEET, source)
+    weights = np.array([row["offpeak_weight"] for row in calendar["periods"]])
+    return pd.Series(weights[position], index=index).rename_axis("time")
+
+
+def read_period_calendar(path: Path, sheets: dict | None = None) -> dict | None:
+    """The workbook's tariff periods, or None for a workbook without a `periods` sheet.
+
+    The `periods` sheet cuts every hour of the year into the tariff's periods,
+    each row one stretch of local clock hours (hour_from ≤ hour < hour_to) on
+    some months and day types, and `period` the name the tariff sheet's rows
+    give their rates for. ESP: P1 (dearest) to P6, six seasons of weekdays,
+    weekends and national holidays in P6. The clock and the holidays are the
+    `settings` and `holidays` sheets'.
+    """
+    source = str(path)
+    sheets = sheets if sheets is not None else pd.read_excel(path, sheet_name=None)
+    periods = _calendar_rows(sheets, PERIODS_SHEET)
+    if periods is None:
+        return None
+    rows = []
+    for row in periods.itertuples():
+        if pd.isna(row.period) or not str(row.period).strip():
+            raise ValueError(f"{source}: a row of the {PERIODS_SHEET} sheet names no period")
+        name = str(row.period).strip()
+        rows.append({"period": name, **_hours(row, PERIODS_SHEET, repr(name), source)})
+    return {**_clock(sheets, PERIODS_SHEET, source), "periods": rows}
+
+
+def period_labels(calendar: dict, index: pd.DatetimeIndex, source: str = "") -> pd.Series:
+    """The tariff period each hour of `index` falls in (ESP: P1 to P6)."""
+    position = _row_of_each_hour(calendar, index, PERIODS_SHEET, source)
+    names = np.array([row["period"] for row in calendar["periods"]], dtype=object)
+    return pd.Series(names[position], index=index, dtype=object).rename_axis("time")
 
 
 def capacity_peak_hours(calendar: dict, price: pd.Series, source: str = "") -> pd.Series:
@@ -483,10 +572,15 @@ def _select_rows(tariff: pd.DataFrame, consumer: str, source: str) -> pd.DataFra
                 f"{source}: {row.component} is a {row.model_variable} in {row.unit!r}, "
                 f"expected {UNITS[row.model_variable]!r}"
             )
-    for column in UNSUPPORTED_COLUMNS:
-        if column in rows and rows[column].notna().any():
-            used = list(rows.loc[rows[column].notna(), "component"])
-            raise NotImplementedError(f"{source}: column {column!r} (used by {used}) is not modelled yet")
+    if "period" not in rows:
+        rows["period"] = math.nan
+    rows["period"] = rows["period"].map(lambda value: value if pd.isna(value) else str(value).strip())
+    timed = rows[rows["period"].notna() & ~rows["model_variable"].isin(PERIOD_VARIABLES)]
+    if not timed.empty:
+        raise NotImplementedError(
+            f"{source}: a period on {sorted(set(timed['component']))} "
+            f"({', '.join(sorted(set(timed['model_variable'])))}) is not modelled yet; "
+            f"only {', '.join(PERIOD_VARIABLES)} rows may name one")
 
     rows["params"] = rows["params"].map(_parse_params) if "params" in rows else [{}] * len(rows)
     return rows
@@ -546,6 +640,24 @@ def _component_terms(rows: pd.DataFrame, band, segment, source: str) -> dict:
                 f"{source}: {component} has no rate for {band[0]:g}–{band[1]:g} h; "
                 f"its h ranges must cover every hour band"
             )
+        # A component with rates by tariff period (ESP's peajes: one row per
+        # period) has one flat €/MWh per period in the band; a period it names
+        # no row for charges nothing. Its rows all name a period, or none do.
+        timed = [row for row in in_band if pd.notna(row.period)]
+        if timed:
+            if len(timed) != len(in_band):
+                raise ValueError(f"{source}: {component} has rows with a period and rows without one")
+            by_period = {}
+            for row in timed:
+                if pd.notna(row.tier_from_mwh) or pd.notna(row.tier_to_mwh):
+                    raise NotImplementedError(f"{source}: {component} is tiered within a period, "
+                                              f"which is not modelled yet")
+                if row.period in by_period:
+                    raise ValueError(f"{source}: {component} has more than one rate for period {row.period} "
+                                     f"in {band[0]:g}–{band[1]:g} h")
+                by_period[row.period] = row.value
+            terms[component] = {"by_period": by_period}
+            continue
         # A component is either one flat rate in the band, or a set of tiers.
         # Two flat rates in the same band would leave it unclear which applies.
         tiered = [row for row in in_band if pd.notna(row.tier_from_mwh) or pd.notna(row.tier_to_mwh)]
@@ -705,17 +817,24 @@ def build_regimes(rows: pd.DataFrame, source: str) -> list[Regime]:
                 capacity=parts.get("capacity", 0.0) * factor,
                 energy=parts.get("energy", 0.0) * factor,
                 fixed=parts.get("fixed", 0.0) * factor,
+                by_period={period: rate * factor for period, rate in parts.get("by_period", {}).items()},
             )
         # A share names no other share (see `billed`), so the order they are
-        # added in does not matter.
+        # added in does not matter. A share of rates by period is a rate by
+        # period, as a share of a rate is a rate.
         for row in shares.itertuples():
             of = [piece.components[name] for name in _applies_to(row.applies_to)]
             share = row.value / 100.0
+            by_period = {}
+            for parts in of:
+                for period, rate in parts.get(BY_PERIOD, {}).items():
+                    by_period[period] = by_period.get(period, 0.0) + share * rate
             piece.add(
                 row.component,
                 capacity=share * sum(parts["capacity_eur_per_mw_per_year"] for parts in of),
                 energy=share * sum(parts["energy_eur_per_mwh"] for parts in of),
                 fixed=share * sum(parts["fixed_eur_per_year"] for parts in of),
+                by_period=by_period,
             )
         return piece
 
@@ -738,6 +857,17 @@ def build_regimes(rows: pd.DataFrame, source: str) -> list[Regime]:
     # An off-peak range cuts nothing: no base regime has one, so it is carried
     # into each of the discount's regimes as a bound of its own, as the TURPE
     # reduction for anti-cyclical sites holds in every h band.
+    #
+    # A discount whose box is its base regime's whole box replaces it instead:
+    # every plant that fits the base regime fits the discount too, and pays no
+    # more there, so the base regime could never be the cheapest and would only
+    # be one more solve. ESP's cargos discount holds from 1 GWh a year, the
+    # import every regime assumes anyway (ASSUMED_MIN_ANNUAL_IMPORT_MWH, see the
+    # tiers above), so ESP has one regime, the discounted one. §19's discounts
+    # and the TURPE reduction hold only in part of their band, or for an
+    # off-peak share, so their base regimes stay.
+    base = {(r.h_min, r.h_max, r.e_min_mwh, r.e_max_mwh): position for position, r in enumerate(regimes)}
+    replaced = set()
     for row in multipliers.itertuples():
         lo, hi = _bound(row.h_min, 0.0), _bound(row.h_max, INF)
         e_min = _bound(row.e_min_mwh, 0.0)
@@ -754,9 +884,29 @@ def build_regimes(rows: pd.DataFrame, source: str) -> list[Regime]:
                     continue
                 name = f"{row.component}_{_label('h', h_lo, h_hi)}" + (
                     "_" + _label("e", e_lo, window[1]) if many_segments or e_lo > 0 else "") + offpeak_label
-                regimes.append(regime(name, h_lo, h_hi, e_lo, window[1], band, segment, scale, offpeak))
+                discounted = regime(name, h_lo, h_hi, e_lo, window[1], band, segment, scale, offpeak)
+                position = base.get((h_lo, h_hi, e_lo, window[1]))
+                if offpeak == (0.0, INF) and position is not None and _no_dearer(discounted, regimes[position]):
+                    replaced.add(position)
+                regimes.append(discounted)
 
-    return regimes
+    return [piece for position, piece in enumerate(regimes) if position not in replaced]
+
+
+def _no_dearer(cheaper: Regime, than: Regime) -> bool:
+    """Whether a regime charges no more than another in every term, so for every plant.
+
+    A discount scales rates down, so it holds unless a scaled component is
+    negative; checked rather than assumed, as only then may the dearer regime
+    be dropped unsolved.
+    """
+    periods = set(cheaper.energy_by_period) | set(than.energy_by_period)
+    tolerance = 1e-9
+    return (cheaper.capacity_eur_per_mw_per_year <= than.capacity_eur_per_mw_per_year + tolerance
+            and cheaper.energy_eur_per_mwh <= than.energy_eur_per_mwh + tolerance
+            and cheaper.fixed_eur_per_year <= than.fixed_eur_per_year + tolerance
+            and all(cheaper.energy_by_period.get(p, 0.0) <= than.energy_by_period.get(p, 0.0) + tolerance
+                    for p in periods))
 
 
 def _connection(rows: pd.DataFrame) -> dict:
@@ -877,6 +1027,17 @@ def build_charges(path: Path, area: str) -> dict:
         if taxed:
             raise ValueError(f"{source}: {taxed} are charged on the import in the peak hours, but the workbook "
                              f"has no {PEAK_PERIODS_SHEET!r} sheet, or an empty one, that says which they are")
+    # Rates by tariff period need the hours of each period, and a period the
+    # tariff names that the calendar does not would charge no hour at all.
+    period_calendar = read_period_calendar(path, sheets)
+    named = sorted({str(period).strip() for period in tariff.get("period", pd.Series(dtype=object)).dropna()})
+    if named and period_calendar is None:
+        raise ValueError(f"{source}: the tariff names periods {named}, but the workbook has no "
+                         f"{PERIODS_SHEET!r} sheet, or an empty one, that says which hours they are")
+    if named:
+        unknown = sorted(set(named) - {row["period"] for row in period_calendar["periods"]})
+        if unknown:
+            raise ValueError(f"{source}: the tariff names periods {unknown} that the {PERIODS_SHEET} sheet has no hours for")
 
     return {
         "area": area,
@@ -884,6 +1045,7 @@ def build_charges(path: Path, area: str) -> dict:
         "national_terms": terms,
         "offpeak_calendar": calendar,
         "peak_calendar": peak_calendar,
+        "period_calendar": period_calendar,
         UTILISATION_WINDOW: read_utilisation_window(sheets, source),
         "consumers": priced,
     }
@@ -894,7 +1056,7 @@ def default_charges(area: str) -> dict:
     the config's `grid` block, and nothing is charged on consumption, whichever
     consumer the run is charged as."""
     return {"area": area, "source": "config", "national_terms": {}, "offpeak_calendar": None,
-            "peak_calendar": None, UTILISATION_WINDOW: None, "consumers": None}
+            "peak_calendar": None, "period_calendar": None, UTILISATION_WINDOW: None, "consumers": None}
 
 
 def for_consumer(charges: dict | None, consumer: str) -> dict | None:
@@ -910,6 +1072,7 @@ def for_consumer(charges: dict | None, consumer: str) -> dict | None:
             "national_terms": charges.get("national_terms") or {},
             "offpeak_calendar": charges.get("offpeak_calendar"),
             "peak_calendar": charges.get("peak_calendar"),
+            "period_calendar": charges.get("period_calendar"),
             UTILISATION_WINDOW: charges.get(UTILISATION_WINDOW)}
     if charges.get("consumers") is None:
         return {**flat, "grid": {"regimes": None},
@@ -937,11 +1100,18 @@ FEE_COLUMN = "fee_per_mwh"
 # The weight each hour's import counts at in the off-peak share (see
 # offpeak_weights); only in the file of an area whose workbook has a calendar.
 OFFPEAK_COLUMN = "offpeak_weight"
+# The tariff period each hour falls in (see period_labels); only in the file of
+# an area whose workbook has a periods sheet.
+PERIOD_COLUMN = "period"
 # The metadata key holding the rest, as JSON.
 METADATA_KEY = b"electricity_charges"
 
 
-def split_hourly(charges: dict) -> tuple[float, dict, dict]:
+def _same(rates: list[float]) -> bool:
+    return all(math.isclose(rate, rates[0], rel_tol=0.0, abs_tol=1e-9) for rate in rates)
+
+
+def split_hourly(charges: dict) -> tuple[dict, dict]:
     """Move the €/MWh every grid regime charges alike out of the regimes.
 
     A component whose energy rate is the same in every regime (DEU: the KWKG,
@@ -952,57 +1122,118 @@ def split_hourly(charges: dict) -> tuple[float, dict, dict]:
     so no MWh is charged twice. A component whose rate differs between regimes
     stays in them entirely; its fixed €/yr (a tier's offset) stays in them too.
 
-    `charges` is one consumer's charges (`for_consumer`). Returns the €/MWh that
-    goes into the column, its rate by component, and `charges` with the regimes
-    reduced by it. An area without regimes (no workbook) moves nothing.
+    The same for rates by tariff period: a component with the same rate in
+    each period in every regime (ESP's peajes energy rates, which no discount
+    scales) goes into the column, each hour at its period's rate; one that
+    differs between regimes (ESP's cargos energy rates, which the
+    electro-intensive discount scales in its regimes only) stays in them, and
+    the solve prices it hour by hour from the period column.
+
+    `charges` is one consumer's charges (`for_consumer`). Returns the rates
+    moved, by component (a €/MWh, or a €/MWh by period), and `charges` with
+    the regimes reduced by them. An area without regimes (no workbook) moves
+    nothing.
     """
     regimes = (charges.get("grid") or {}).get("regimes")
     if not regimes:
-        return 0.0, {}, charges
+        return {}, charges
 
-    def energy(regime: dict, component: str) -> float:
-        return float((regime["components"].get(component) or {}).get("energy_eur_per_mwh", 0.0))
+    def parts(regime: dict, component: str) -> dict:
+        return regime["components"].get(component) or {}
 
     names = dict.fromkeys(name for regime in regimes for name in regime["components"])
     hourly = {}
     for name in names:
-        rates = [energy(regime, name) for regime in regimes]
-        if rates[0] != 0.0 and all(math.isclose(rate, rates[0], rel_tol=0.0, abs_tol=1e-9) for rate in rates):
+        rates = [float(parts(regime, name).get("energy_eur_per_mwh", 0.0)) for regime in regimes]
+        if rates[0] != 0.0 and _same(rates):
             hourly[name] = rates[0]
+        tables = [parts(regime, name).get(BY_PERIOD) or {} for regime in regimes]
+        periods = sorted(set().union(*tables))
+        by_period = {period: [float(table.get(period, 0.0)) for table in tables] for period in periods}
+        if any(rates[0] != 0.0 for rates in by_period.values()) and all(_same(r) for r in by_period.values()):
+            if name in hourly:
+                raise ValueError(f"{charges.get('source', '')}: {name} has a flat rate and rates by period")
+            hourly[name] = {period: rates[0] for period, rates in by_period.items()}
 
+    flat = sum(rate for rate in hourly.values() if not isinstance(rate, dict))
+    moved_by_period = _by_period_sum(hourly)
     reduced = []
     for regime in regimes:
         components = {}
-        for name, parts in regime["components"].items():
-            parts = dict(parts)
+        for name, own in regime["components"].items():
+            own = dict(own)
             if name in hourly:
-                parts.pop("energy_eur_per_mwh", None)
-            if any(value != 0.0 for value in parts.values()):
-                components[name] = parts
+                own.pop(BY_PERIOD if isinstance(hourly[name], dict) else "energy_eur_per_mwh", None)
+            if own:
+                components[name] = own
+        left = dict(regime.get("energy_by_period_eur_per_mwh") or {})
+        for period, rate in moved_by_period.items():
+            left[period] = _num(float(left.get(period, 0.0)) - rate)
         reduced.append({**regime,
-                        "energy_eur_per_mwh": _num(float(regime["energy_eur_per_mwh"]) - sum(hourly.values())),
+                        "energy_eur_per_mwh": _num(float(regime["energy_eur_per_mwh"]) - flat),
+                        "energy_by_period_eur_per_mwh": {period: rate for period, rate in left.items() if rate != 0},
                         "components": components})
     split = {**charges, "grid": {**charges["grid"], "regimes": reduced}}
-    return sum(hourly.values()), hourly, split
+    return hourly, split
+
+
+def _by_period_sum(components: dict) -> dict[str, float]:
+    """The €/MWh by period of several components together; flat rates are left out."""
+    total: dict[str, float] = {}
+    for rate in components.values():
+        if isinstance(rate, dict):
+            for period, value in rate.items():
+                total[period] = total.get(period, 0.0) + float(value)
+    return total
+
+
+def hourly_by_period(rates: dict, periods: pd.Series | None, source: str = "") -> pd.Series:
+    """A €/MWh by period as an hourly series, each hour at its period's rate (0 for a period not named).
+
+    `periods` is the period column of the charges parquet; a rate by period in
+    an area without one stops the rule rather than charge it in no hour.
+    """
+    if not rates:
+        return pd.Series(0.0, index=periods.index) if periods is not None else pd.Series(dtype=float)
+    if periods is None:
+        raise ValueError(f"{source}: rates by period {sorted(rates)} but no {PERIOD_COLUMN!r} column that says "
+                         f"which hours they are")
+    return periods.map({period: float(rate) for period, rate in rates.items()}).fillna(0.0).astype(float)
 
 
 def charges_frame(charges: dict, index: pd.DatetimeIndex) -> tuple[pd.DataFrame, dict]:
     """The charges parquet's table and its metadata, for one consumer's charges.
 
-    The fee is the same in every hour for DEU, whose tariff has no time-of-use
-    charges; a country with them (FRA's peak and off-peak periods) fills the
-    column hour by hour, on the same naive hourly index the market series use.
-    An area whose workbook has an off-peak calendar (FRA) gets a second column,
-    each hour's weight in the off-peak share.
+    The fee is the same in every hour for DEU and FRA, whose tariffs charge no
+    €/MWh by time of use; ESP's peajes energy rates differ by tariff period,
+    so its column holds each hour at its period's rate, on the same naive
+    hourly index the market series use. An area whose workbook has an
+    off-peak calendar (FRA) gets a column with each hour's weight in the
+    off-peak share; one whose workbook has tariff periods (ESP) a column with
+    each hour's period, for the rates by period that stay in the regimes.
     """
-    fee, hourly, split = split_hourly(charges)
-    table = pd.DataFrame({FEE_COLUMN: float(fee)}, index=index)
+    hourly, split = split_hourly(charges)
+    source = charges.get("source", "")
+    flat = sum(rate for rate in hourly.values() if not isinstance(rate, dict))
+    table = pd.DataFrame({FEE_COLUMN: float(flat)}, index=index)
     table.index.name = "time"
     calendar = charges.get("offpeak_calendar")
     if calendar:
-        table[OFFPEAK_COLUMN] = offpeak_weights(calendar, index, charges.get("source", "")).to_numpy()
-    metadata = {**split, "hourly_fee": {"eur_per_mwh": _num(fee),
-                                         "components": {name: _num(rate) for name, rate in hourly.items()}}}
+        table[OFFPEAK_COLUMN] = offpeak_weights(calendar, index, source).to_numpy()
+    period_calendar = charges.get("period_calendar")
+    periods = None
+    if period_calendar:
+        periods = period_labels(period_calendar, index, source)
+        table[PERIOD_COLUMN] = periods.to_numpy()
+    by_period = _by_period_sum(hourly)
+    if by_period:
+        table[FEE_COLUMN] += hourly_by_period(by_period, periods, source).to_numpy()
+    metadata = {**split, "hourly_fee": {
+        "eur_per_mwh": _num(flat),
+        "eur_per_mwh_by_period": {period: _num(rate) for period, rate in by_period.items()},
+        "components": {name: ({period: _num(value) for period, value in rate.items()} if isinstance(rate, dict)
+                              else _num(rate))
+                       for name, rate in hourly.items()}}}
     return table, metadata
 
 

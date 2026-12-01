@@ -9,6 +9,7 @@ workbook.
 import math
 from pathlib import Path
 
+import numpy as np
 import pandas as pd
 import pytest
 
@@ -21,8 +22,8 @@ NA = float("nan")
 
 
 def _row(component, variable, value, h=(NA, NA), e_min=NA, tier=(NA, NA), consumer=NA,
-         applies_to=NA, params=NA, offpeak=(NA, NA)):
-    return [component, variable, value, _tariff.UNITS[variable], NA, h[0], h[1], e_min,
+         applies_to=NA, params=NA, offpeak=(NA, NA), period=NA):
+    return [component, variable, value, _tariff.UNITS[variable], period, h[0], h[1], e_min,
             tier[0], tier[1], offpeak[0], offpeak[1], consumer, applies_to, params]
 
 
@@ -456,8 +457,22 @@ def test_the_offpeak_calendar_is_read_from_the_offpeak_periods_sheet():
     sheets = {"settings": SETTINGS, "holidays": HOLIDAYS, "offpeak_periods": periods}
     calendar = _tariff.read_offpeak_calendar(Path("test.xlsx"), sheets)
     assert calendar["periods"][0]["months"] == list(range(1, 13))
-    # The old sheet name is not read any more.
-    assert _tariff.read_offpeak_calendar(Path("test.xlsx"), {"periods": periods}) is None
+    # A periods sheet without weights is the tariff periods' only (ESP before the P6 condition).
+    unweighted = periods.drop(columns="offpeak_weight")
+    assert _tariff.read_offpeak_calendar(Path("test.xlsx"), {"periods": unweighted}) is None
+
+
+def test_the_offpeak_weights_may_come_from_the_periods_sheet():
+    """ESP: the cargos discount counts the consumption in P6, its tariff periods' cheapest."""
+    periods = pd.DataFrame({"period": ["P1", "P6"], "months": [NA, NA], "daytypes": ["weekday", "weekend|holiday"],
+                            "hour_from": [0, 0], "hour_to": [24, 24], "offpeak_weight": [0.0, 1.0]})
+    sheets = {"settings": SETTINGS, "holidays": HOLIDAYS, "periods": periods}
+    calendar = _tariff.read_offpeak_calendar(Path("test.xlsx"), sheets)
+    assert [(row["period"], row["offpeak_weight"]) for row in calendar["periods"]] == [("P1", 0.0), ("P6", 1.0)]
+    with pytest.raises(ValueError, match="both the offpeak_periods and the periods sheet"):
+        _tariff.read_offpeak_calendar(Path("test.xlsx"), {**sheets, "offpeak_periods": periods})
+    with pytest.raises(ValueError, match="of the periods sheet has no offpeak_weight"):
+        _tariff.read_offpeak_calendar(Path("test.xlsx"), {**sheets, "periods": periods.assign(offpeak_weight=[NA, 1.0])})
 
 
 def _winter_price():
@@ -530,3 +545,191 @@ def test_a_utilisation_window_that_is_no_whole_number_of_hours_is_refused(value)
     settings = pd.DataFrame({"name": [_tariff.UTILISATION_WINDOW], "value": [value]})
     with pytest.raises(ValueError, match="whole number of hours"):
         _tariff.read_utilisation_window({_tariff.SETTINGS_SHEET: settings}, "test")
+
+
+# -- Tariff periods (ESP: P1 to P6) ------------------------------------------
+
+# The Spanish peninsula's six periods: 0-8 h and weekends and national holidays
+# P6, the weekday hours by season (Circular 3/2020).
+def _spanish_calendar():
+    periods = [{"period": "P6", "months": list(range(1, 13)), "daytypes": ["weekday", "weekend", "holiday"],
+                "hour_from": 0, "hour_to": 8},
+               {"period": "P6", "months": list(range(1, 13)), "daytypes": ["weekend", "holiday"],
+                "hour_from": 8, "hour_to": 24}]
+    for months, low, high in (([1, 2, 7, 12], "P2", "P1"), ([3, 11], "P3", "P2"),
+                              ([6, 8, 9], "P4", "P3"), ([4, 5, 10], "P5", "P4")):
+        for start, end, period in ((8, 9, low), (9, 14, high), (14, 18, low), (18, 22, high), (22, 24, low)):
+            periods.append({"period": period, "months": months, "daytypes": ["weekday"],
+                            "hour_from": start, "hour_to": end})
+    return {"timezone": "Europe/Madrid", "holidays": ["2025-01-01", "2025-01-06", "2025-12-25"],
+            "periods": periods}
+
+
+SPANISH_CALENDAR = _spanish_calendar()
+P = ["P1", "P2", "P3", "P4", "P5", "P6"]
+PEAJES = [8.427, 3.946, 1.458, 0.716, 0.038, 0.004]
+CARGOS = [2.848, 2.109, 1.139, 0.57, 0.365, 0.228]
+# The peajes and cargos energy rates by period, a flat fee, and the cargos
+# discount for electro-intensive plants from 1 GWh: it scales the cargos only.
+def _spanish(e_min=1000):
+    return _sheet(
+        *[_row("electricity_fee", "fee_eur_per_mwh", rate, period=p) for p, rate in zip(P, PEAJES)],
+        *[_row("system_charges_electricity_fee", "fee_eur_per_mwh", rate, period=p) for p, rate in zip(P, CARGOS)],
+        _row("ancillary_services", "fee_eur_per_mwh", 15.78),
+        _row("power_fee", "fee_eur_per_mw_per_year", 12250.0),
+        _row("system_charges_discount", "multiplier", 0.487875, e_min=e_min, consumer="iron_steel",
+             applies_to="system_charges_electricity_fee"),
+    )
+
+
+SPANISH = _spanish()
+# The same discount from 10 GWh, which every regime does not reach: it stays a
+# regime of its own beside the base one, so the cargos differ between regimes.
+SPANISH_FROM_10_GWH = _spanish(e_min=10_000)
+
+@pytest.mark.parametrize("utc, period", [
+    ("2025-01-07 08:00", "P1"),  # a Tuesday in January, 9 h in Madrid (UTC+1): high season, dearest
+    ("2025-01-07 07:00", "P2"),  # 8 h in Madrid
+    ("2025-01-07 06:00", "P6"),  # 7 h in Madrid: night
+    ("2025-01-06 10:00", "P6"),  # Epiphany, a Monday: a national holiday, P6 all day
+    ("2025-07-12 10:00", "P6"),  # a Saturday in July
+    ("2025-04-08 08:00", "P4"),  # a Tuesday in April, 10 h in Madrid (UTC+2): low season's dear hours
+    ("2025-03-11 13:00", "P3"),  # a Tuesday in March, 14 h in Madrid (UTC+1)
+])
+def test_each_hour_falls_in_its_tariff_period_on_the_local_clock(utc, period):
+    index = pd.date_range("2025-01-01", "2025-12-31 23:00", freq="h")
+    assert _tariff.period_labels(SPANISH_CALENDAR, index)[pd.Timestamp(utc)] == period
+
+
+def test_a_year_of_spanish_hours_is_mostly_p6():
+    """Every night and every weekend: over half the year."""
+    index = pd.date_range("2025-01-01", "2025-12-31 23:00", freq="h")
+    labels = _tariff.period_labels(SPANISH_CALENDAR, index)
+    assert set(labels) == set(P)
+    assert 0.5 < (labels == "P6").mean() < 0.6
+
+
+def test_an_hour_in_no_tariff_period_is_refused():
+    index = pd.date_range("2025-01-01", periods=48, freq="h")
+    with pytest.raises(ValueError, match="no period of the periods sheet"):
+        _tariff.period_labels({**SPANISH_CALENDAR, "periods": SPANISH_CALENDAR["periods"][1:]}, index)
+
+
+def test_a_regime_carries_the_rates_by_period_and_the_discount_scales_its_own():
+    regimes = {regime.name: regime for regime in _regimes(SPANISH_FROM_10_GWH)}
+    assert set(regimes) == {"h0-", "system_charges_discount_h0-_e10000-"}
+    base, discounted = regimes["h0-"], regimes["system_charges_discount_h0-_e10000-"]
+    for p, peaje, cargo in zip(P, PEAJES, CARGOS):
+        assert base.energy_by_period[p] == pytest.approx(peaje + cargo)
+        assert discounted.energy_by_period[p] == pytest.approx(peaje + 0.487875 * cargo)
+    # The flat rates are the regime's flat €/MWh, as before.
+    assert base.energy_eur_per_mwh == pytest.approx(15.78)
+    assert base.capacity_eur_per_mw_per_year == pytest.approx(12250.0)
+    assert discounted.components["electricity_fee"][_tariff.BY_PERIOD] == dict(zip(P, PEAJES))
+
+
+def test_a_discount_from_the_1_gwh_every_regime_assumes_replaces_its_base_regime():
+    """Every regime holds from 1 GWh, so the cargos discount from 1 GWh holds
+    for every plant: the undiscounted regime could never win and is not solved."""
+    (only,) = _regimes(SPANISH)
+    assert only.name == "system_charges_discount_h0-_e1000-"
+    assert only.e_min_mwh == _tariff.ASSUMED_MIN_ANNUAL_IMPORT_MWH
+    assert only.energy_by_period == pytest.approx({p: peaje + 0.487875 * cargo
+                                                   for p, peaje, cargo in zip(P, PEAJES, CARGOS)})
+
+
+def test_a_discount_in_only_part_of_its_band_keeps_the_base_regime():
+    """§19's discounts start at 7000 h: below, only the base regime fits."""
+    names = [regime.name for regime in _regimes(GERMAN)]
+    assert "h2500-" in names and "h0-2500" in names
+
+
+def test_a_share_of_rates_by_period_is_a_rate_by_period():
+    sheet = pd.concat([SPANISH_FROM_10_GWH, _sheet(_row("excise", "percent_of", 5.0,
+                                                        applies_to="electricity_fee, ancillary_services"))],
+                      ignore_index=True)
+    base = next(regime for regime in _regimes(sheet) if regime.name == "h0-")
+    excise = base.components["excise"]
+    assert excise["energy_eur_per_mwh"] == pytest.approx(0.05 * 15.78)
+    assert excise[_tariff.BY_PERIOD] == pytest.approx({p: 0.05 * rate for p, rate in zip(P, PEAJES)})
+
+
+def test_rates_alike_in_every_regime_go_into_the_hourly_fee_by_period():
+    """The peajes are the same in both regimes: the column charges each hour its
+    period's peaje. The cargos differ (discounted in one), so they stay in the
+    regimes, by period, and the parquet says each hour's period."""
+    index = pd.date_range("2025-01-07", periods=24, freq="h")  # a Tuesday in January
+    charges = {"area": "ESP", "source": "test", "period_calendar": SPANISH_CALENDAR,
+               **_tariff._consumer_charges(SPANISH_FROM_10_GWH, "iron_steel", "test")}
+    table, metadata = _tariff.charges_frame(charges, index)
+    hourly = metadata["hourly_fee"]
+    assert hourly["components"]["electricity_fee"] == dict(zip(P, PEAJES))
+    assert hourly["components"]["ancillary_services"] == 15.78
+    assert "system_charges_electricity_fee" not in hourly["components"]
+    labels = table[_tariff.PERIOD_COLUMN]
+    assert list(labels.iloc[7:10]) == ["P2", "P1", "P1"]  # 8, 9 and 10 h in Madrid
+    expected = 15.78 + labels.map(dict(zip(P, PEAJES)))
+    assert np.allclose(table[_tariff.FEE_COLUMN], expected)
+    for regime in metadata["grid"]["regimes"]:
+        assert "electricity_fee" not in regime["components"]
+        factor = 0.487875 if regime["name"].startswith("system_charges_discount") else 1.0
+        assert regime["energy_by_period_eur_per_mwh"] == pytest.approx(
+            {p: factor * rate for p, rate in zip(P, CARGOS)}, abs=1e-6)  # rounded to 6 decimals
+        assert regime["energy_eur_per_mwh"] == 0
+
+
+def test_with_one_regime_every_rate_by_period_is_the_hourly_fee():
+    """With the discount from 1 GWh there is one regime, so the discounted
+    cargos are charged alike in all of them and go into the column too."""
+    index = pd.date_range("2025-01-07", periods=24, freq="h")
+    charges = {"area": "ESP", "source": "test", "period_calendar": SPANISH_CALENDAR,
+               **_tariff._consumer_charges(SPANISH, "iron_steel", "test")}
+    table, metadata = _tariff.charges_frame(charges, index)
+    assert metadata["hourly_fee"]["eur_per_mwh_by_period"] == pytest.approx(
+        {p: peaje + 0.487875 * cargo for p, peaje, cargo in zip(P, PEAJES, CARGOS)}, abs=1e-6)
+    (regime,) = metadata["grid"]["regimes"]
+    assert regime["energy_by_period_eur_per_mwh"] == {}
+
+
+def test_a_period_on_a_power_rate_is_not_modelled_yet():
+    sheet = _sheet(_row("power_fee", "fee_eur_per_mw_per_year", 6606.205, period="P1"))
+    with pytest.raises(NotImplementedError, match=r"a period on \['power_fee'\]"):
+        _tariff._select_rows(sheet, "iron_steel", "test")
+
+
+def test_a_component_with_and_without_periods_is_refused():
+    sheet = _sheet(_row("electricity_fee", "fee_eur_per_mwh", 8.427, period="P1"),
+                   _row("electricity_fee", "fee_eur_per_mwh", 1.0))
+    with pytest.raises(ValueError, match="rows with a period and rows without one"):
+        _regimes(sheet)
+
+
+def _write_spanish(path, periods_rows):
+    sheet = SPANISH.assign(national_term=NA)
+    settings = pd.DataFrame({"name": ["timezone"], "value": ["Europe/Madrid"]})
+    holidays = pd.DataFrame({"date": pd.to_datetime(SPANISH_CALENDAR["holidays"]), "name": "holiday"})
+    periods = pd.DataFrame([{"period": row["period"],
+                             "months": ", ".join(str(m) for m in row["months"]),
+                             "daytypes": "|".join(row["daytypes"]),
+                             "hour_from": row["hour_from"], "hour_to": row["hour_to"]} for row in periods_rows])
+    with pd.ExcelWriter(path) as writer:
+        sheet.to_excel(writer, sheet_name="tariff", index=False)
+        settings.to_excel(writer, sheet_name="settings", index=False)
+        holidays.to_excel(writer, sheet_name="holidays", index=False)
+        periods.to_excel(writer, sheet_name="periods", index=False)
+
+
+def test_the_period_calendar_is_read_from_the_periods_sheet(tmp_path):
+    path = tmp_path / "ESP.xlsx"
+    _write_spanish(path, SPANISH_CALENDAR["periods"])
+    charges = _tariff.build_charges(path, "ESP")
+    assert charges["period_calendar"] == SPANISH_CALENDAR
+    assert _tariff.for_consumer(charges, "iron_steel")["period_calendar"] == SPANISH_CALENDAR
+
+
+def test_a_period_the_calendar_has_no_hours_for_is_refused(tmp_path):
+    path = tmp_path / "ESP.xlsx"
+    _write_spanish(path, [{**row, "period": "P2"} if row["period"] == "P1" else row
+                          for row in SPANISH_CALENDAR["periods"]])
+    with pytest.raises(ValueError, match=r"names periods \['P1'\] that the periods sheet has no hours for"):
+        _tariff.build_charges(path, "ESP")
