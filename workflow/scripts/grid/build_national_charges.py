@@ -60,6 +60,15 @@ def main() -> None:
     for regime in metadata["grid"]["regimes"] or []:
         log.info(f"  {regime['name']}: {regime['capacity_eur_per_mw_per_year']} EUR/MW/yr, "
                  f"{regime['energy_eur_per_mwh']} EUR/MWh on top, {regime['fixed_eur_per_year']} EUR/yr")
+        for key, what in (("capacity_by_period_eur_per_mw_per_year", "EUR/MW/yr on the power contracted"),
+                          ("energy_by_period_eur_per_mwh", "EUR/MWh on top")):
+            if regime.get(key):
+                log.info(f"    by period, {what}: {regime[key]}")
+        if regime.get(_tariff.PRICE_SHARE) or regime.get(_tariff.PRICE_SHARE_BY_PERIOD):
+            log.info(f"    share of the price: {regime[_tariff.PRICE_SHARE]} + by period "
+                     f"{regime[_tariff.PRICE_SHARE_BY_PERIOD]}")
+        for floor in regime.get("floors") or []:
+            log.info(f"    floor: {floor['name']} at least {floor[_tariff.MIN_EUR_PER_MWH]} EUR/MWh imported")
 
     out = Path(snakemake.output[0])
     out.parent.mkdir(parents=True, exist_ok=True)

@@ -462,3 +462,82 @@ def test_shares_of_the_price_bill_each_hours_price_on_its_import():
            "start_date": "20250301", "end_date": "20250302"}
     summary = extract_summary(n, "national", run, TEMPLATE)
     assert summary["total_annual_cost_meur"] * 1e6 == pytest.approx(_kept_total(outcome), rel=1e-9)
+
+
+# Floors: what a charge comes to a year is at least so much per MWh imported.
+FEE = 10.0
+
+
+def _floored_area(rebate_floor=None, tax_floor=None, rebate=0.1, tax=1.0) -> national_fees.Area:
+    """A €/MWh fee, a discount to 10 % of it with a floor, and a 1 % tax on the
+    fee with a floor of its own; no conditions, so both regimes always fit."""
+    def params(floor):
+        return float("nan") if floor is None else f"min_eur_per_mwh={floor}"
+    sheet = _sheet(
+        _row("fee", "fee_eur_per_mwh", FEE),
+        _row("rebate", "multiplier", rebate, applies_to="fee", params=params(rebate_floor)),
+        _row("tax", "percent_of", tax, applies_to="fee", params=params(tax_floor)),
+    )
+    sheet["params"] = sheet["params"].astype(object)
+    charges = {"area": "DEU", "source": "test", "consumer": "iron_steel", "national_terms": {},
+               **_tariff._consumer_charges(sheet, "iron_steel", "test")}
+    table, metadata = _tariff.charges_frame(charges, INDEX)
+    return national_fees.Area("DEU", metadata, table[_tariff.FEE_COLUMN])
+
+
+def _lines(bill) -> dict:
+    lines = {}
+    for line in bill["charges"]:
+        lines[line["component"]] = lines.get(line["component"], 0.0) + line["eur_per_year"]
+    return lines
+
+
+def _closes(n, outcome):
+    outside = national_fees.outside_network_costs_eur_per_year(outcome)
+    assert _network_costs(n) + outside == pytest.approx(_kept_total(outcome), rel=1e-9)
+    run = {"run": "DEU", "origin": "DEU", "destination": "DEU", "route": "h2-dri-eaf",
+           "start_date": "20250301", "end_date": "20250302"}
+    summary = extract_summary(n, "national", run, TEMPLATE)
+    assert summary["total_annual_cost_meur"] * 1e6 == pytest.approx(_kept_total(outcome), rel=1e-9)
+
+
+def test_a_floor_tops_a_share_up_to_its_minimum_per_mwh():
+    """1 % of the discounted fee is 0.01 €/MWh; the tax's floor makes it 0.5."""
+    n, outcome = _solve(area=_floored_area(tax_floor=0.5))
+    bill = outcome["meters"]["grid_import"]
+    energy = bill["energy_mwh_per_year"]
+    assert bill["regime"] == "rebate_h0-_e1000-"
+    assert _lines(bill)["tax"] == pytest.approx(0.5 * energy)
+    (floor,) = bill["floors"]
+    assert floor["top_up_eur_per_year"] == pytest.approx((0.5 - 0.01 * FEE * 0.1) * energy)
+    assert bill["bill_eur_per_year"] == pytest.approx((FEE * 0.1 + 0.5) * energy)
+    _closes(n, outcome)
+
+
+def test_a_floor_below_the_charge_tops_nothing_up():
+    n, outcome = _solve(area=_floored_area(tax_floor=0.001))
+    bill = outcome["meters"]["grid_import"]
+    assert bill["floor_top_up_eur_per_year"] == 0
+    assert _lines(bill)["tax"] == pytest.approx(0.01 * FEE * 0.1 * bill["energy_mwh_per_year"])
+    _closes(n, outcome)
+
+
+def test_a_discounts_floor_is_topped_up_and_the_share_on_it_charged_on_the_top_up():
+    """The discount leaves 1 €/MWh of the fee, its floor makes it 3; the 1 % tax
+    is charged on the 3. Still cheaper than the 10 €/MWh without the discount."""
+    n, outcome = _solve(area=_floored_area(rebate_floor=3.0))
+    bill = outcome["meters"]["grid_import"]
+    energy = bill["energy_mwh_per_year"]
+    assert bill["regime"] == "rebate_h0-_e1000-"
+    lines = _lines(bill)
+    assert lines["fee"] == pytest.approx(FEE * 0.1 * energy)
+    assert lines["rebate"] == pytest.approx((3.0 - FEE * 0.1) * energy)
+    assert lines["tax"] == pytest.approx(0.01 * 3.0 * energy)
+    assert bill["bill_eur_per_year"] == pytest.approx(3.0 * 1.01 * energy)
+    _closes(n, outcome)
+
+
+def test_a_discount_whose_floor_outweighs_it_loses_to_the_base_regime():
+    """A floor of 20 €/MWh on a 10 €/MWh fee: the discount is dearer and the base regime is kept."""
+    _, outcome = _solve(area=_floored_area(rebate_floor=20.0))
+    assert outcome["meters"]["grid_import"]["regime"] == "h0-"

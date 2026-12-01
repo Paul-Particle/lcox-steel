@@ -487,14 +487,16 @@ def _national_bill(n: pypsa.Network, generator: str) -> dict | None:
 
 
 def _outside_network(n: pypsa.Network, generator: str) -> tuple[float, float, float]:
-    """A connection's yearly costs in no network cost: (the regime's fixed €/yr,
-    the connection's fixed one-off sum per year, the power rates on what it
+    """A connection's yearly costs in no network cost: (the regime's fixed €/yr
+    and its floors' top-ups, the connection's fixed one-off sum per year, the power rates on what it
     contracted below the top tariff period: ESP's P1 to P5). All zero without
     a national bill."""
     bill = _national_bill(n, generator)
     if bill is None:
         return 0.0, 0.0, 0.0
-    return (float(bill["fixed_eur_per_year"]), float(bill["connection"]["lump_sum_eur_per_year"]),
+    # The floors' top-ups are billed per MWh, with the regime's fixed €/yr.
+    return (float(bill["fixed_eur_per_year"]) + float(bill.get("floor_top_up_eur_per_year") or 0.0),
+            float(bill["connection"]["lump_sum_eur_per_year"]),
             float((bill.get("contracted_power") or {}).get("eur_per_year_outside_network") or 0.0))
 
 

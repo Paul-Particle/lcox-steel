@@ -190,8 +190,12 @@ PERIOD_VARIABLES = (ENERGY, CAPACITY)
 OFFPEAK_PERIODS_SHEET, PEAK_PERIODS_SHEET, PERIODS_SHEET = "offpeak_periods", "peak_periods", "periods"
 HOLIDAYS_SHEET, SETTINGS_SHEET = "holidays", "settings"
 DAYTYPES = ("weekday", "weekend", "holiday")
-# The keys the `params` column may hold (see _parse_params).
-KNOWN_PARAMS = ("one_of",)
+# The keys the `params` column may hold (see _parse_params). `min_eur_per_mwh`
+# is a floor: what a discount leaves of its components, or what a share comes
+# to, is at least this per MWh imported (ESP: 0.5 €/MWh on the cargos after
+# the electro-intensive discount, and on the steel excise).
+MIN_EUR_PER_MWH = "min_eur_per_mwh"
+KNOWN_PARAMS = ("one_of", MIN_EUR_PER_MWH)
 
 INF = math.inf
 # What a grid run is assumed to import a year at least, through a connection it
@@ -225,6 +229,13 @@ class Regime:
     price_share: float = 0.0
     price_share_by_period: dict = field(default_factory=dict)
     components: dict = field(default_factory=dict)
+    # Floors on what some components come to a year, at least min_eur_per_mwh
+    # × the import (`min_eur_per_mwh` params): each {"name", "components",
+    # "min_eur_per_mwh", "surcharges"}, a discount's before a share's. The
+    # solve tops a component up to its floor (scripts/solve/national_fees.py,
+    # `add_floors`); `surcharges` are the shares charged on that top-up as well
+    # (ESP's excise on the cargos', which its own floor then counts).
+    floors: list = field(default_factory=list)
 
     def add(self, component: str, capacity=0.0, energy=0.0, fixed=0.0, by_period=None,
             capacity_by_period=None, price_share=0.0, price_share_by_period=None) -> None:
@@ -289,6 +300,7 @@ class Regime:
             "energy_by_period_eur_per_mwh": {period: _num(rate) for period, rate in self.energy_by_period.items()},
             "capacity_by_period_eur_per_mw_per_year": {period: _num(rate)
                                                        for period, rate in self.capacity_by_period.items()},
+            "floors": [dict(floor) for floor in self.floors],
             PRICE_SHARE: _share(self.price_share),
             PRICE_SHARE_BY_PERIOD: {period: _share(rate) for period, rate in self.price_share_by_period.items()},
             "components": components,
@@ -849,6 +861,40 @@ def build_regimes(rows: pd.DataFrame, source: str) -> list[Regime]:
         if unknown:
             raise ValueError(f"{source}: {row.component} applies to unknown components {sorted(unknown)}")
 
+    # The floors (`min_eur_per_mwh`). A share's holds in every regime, as the
+    # share does; a discount's only in the discount's own regimes, on what it
+    # leaves of its components. A share charged on all of a discount's
+    # components is charged on its top-up too; on some of them only, it is
+    # unclear which part of the top-up it would be charged on, so refused.
+    def floor_of(row) -> float | None:
+        value = row.params.get(MIN_EUR_PER_MWH)
+        if value is None:
+            return None
+        if row.model_variable not in (MULTIPLIER, PERCENT_OF) or row.component in of_price:
+            raise ValueError(f"{source}: {row.component} has a {MIN_EUR_PER_MWH}, which only a discount or a "
+                             f"share of tariff components may have")
+        return float(value)
+
+    def surcharges(components: list[str]) -> dict[str, float]:
+        on_top = {}
+        for row in other_shares.itertuples():
+            named = set(_applies_to(row.applies_to)) & set(components)
+            if named and named != set(components):
+                raise NotImplementedError(f"{source}: {row.component} is charged on part of the components "
+                                          f"{components} that a floor tops up, which is not modelled yet")
+            if named:
+                on_top[row.component] = on_top.get(row.component, 0.0) + row.value / 100.0
+        return on_top
+
+    for row in rows.itertuples():
+        if MIN_EUR_PER_MWH in row.params:
+            floor_of(row)
+    share_floors = [{"name": row.component, "components": [row.component], MIN_EUR_PER_MWH: floor_of(row),
+                     "surcharges": {}}
+                    for row in other_shares.itertuples() if floor_of(row) is not None]
+    for row in price_shares.itertuples():
+        floor_of(row)
+
     bands = _breakpoints(rates, "h_min", "h_max")
 
     # Each energy segment is priced at its own tier rates (`segment`) and holds
@@ -878,9 +924,9 @@ def build_regimes(rows: pd.DataFrame, source: str) -> list[Regime]:
     # Then the shares, each a percentage of its components as they stand now,
     # after the discount: the CTA is 5 % of the TURPE fees the plant actually
     # pays, so in the TURPE reduction's regime it is 5 % of the reduced fees.
-    def regime(name, h_lo, h_hi, e_lo, e_hi, band, segment, scale=None, offpeak=(0.0, INF)):
+    def regime(name, h_lo, h_hi, e_lo, e_hi, band, segment, scale=None, offpeak=(0.0, INF), floors=()):
         scale = scale or {}
-        piece = Regime(name, h_lo, h_hi, e_lo, e_hi, *offpeak)
+        piece = Regime(name, h_lo, h_hi, e_lo, e_hi, *offpeak, floors=[*floors, *share_floors])
         for row in fixed_rows.itertuples():
             piece.add(row.component, fixed=row.value * scale.get(row.component, 1.0))
         for component, parts in _component_terms(rates, band, segment, source).items():
@@ -967,6 +1013,10 @@ def build_regimes(rows: pd.DataFrame, source: str) -> list[Regime]:
         offpeak = (_bound(row.offpeak_min, 0.0), _bound(row.offpeak_max, INF))
         offpeak_label = "" if offpeak == (0.0, INF) else "_" + _label("op", *offpeak)
         scale = {name: row.value for name in _applies_to(row.applies_to)}
+        own_floor = floor_of(row)
+        floors = [] if own_floor is None else [
+            {"name": row.component, "components": _applies_to(row.applies_to), MIN_EUR_PER_MWH: own_floor,
+             "surcharges": surcharges(_applies_to(row.applies_to))}]
         for band in bands:
             h_lo, h_hi = max(lo, band[0]), min(hi, band[1])
             if h_lo >= h_hi:
@@ -977,7 +1027,7 @@ def build_regimes(rows: pd.DataFrame, source: str) -> list[Regime]:
                     continue
                 name = f"{row.component}_{_label('h', h_lo, h_hi)}" + (
                     "_" + _label("e", e_lo, window[1]) if many_segments or e_lo > 0 else "") + offpeak_label
-                discounted = regime(name, h_lo, h_hi, e_lo, window[1], band, segment, scale, offpeak)
+                discounted = regime(name, h_lo, h_hi, e_lo, window[1], band, segment, scale, offpeak, floors)
                 position = base.get((h_lo, h_hi, e_lo, window[1]))
                 if offpeak == (0.0, INF) and position is not None and _no_dearer(discounted, regimes[position]):
                     replaced.add(position)
@@ -994,6 +1044,10 @@ def _no_dearer(cheaper: Regime, than: Regime) -> bool:
     be dropped unsolved.
     """
     tolerance = 1e-9
+    # A floor of its own can make the discounted regime the dearer one (ESP's
+    # cargos discount leaves at least 0.5 €/MWh), so it never replaces another.
+    if cheaper.floors != than.floors:
+        return False
 
     def below(mine: dict, theirs: dict) -> bool:
         return all(mine.get(p, 0.0) <= theirs.get(p, 0.0) + tolerance for p in set(mine) | set(theirs))
@@ -1289,9 +1343,12 @@ def split_hourly(charges: dict) -> tuple[dict, dict]:
         tables = [parts(regime, name).get(BY_PERIOD) or {} for regime in regimes]
         periods = sorted(set().union(*tables))
         by_period = {period: [float(table.get(period, 0.0)) for table in tables] for period in periods}
-        if any(rates[0] != 0.0 for rates in by_period.values()) and all(_same(r) for r in by_period.values()):
-            if name in hourly:
-                raise ValueError(f"{charges.get('source', '')}: {name} has a flat rate and rates by period")
+        # A component with both, alike in every regime (ESP's excise for a
+        # standard consumer: on grid stability, flat, and on the peajes, by
+        # period), moves its flat rate; its rates by period stay in the regimes,
+        # which the solve prices from the period column all the same.
+        if (name not in hourly and any(rates[0] != 0.0 for rates in by_period.values())
+                and all(_same(r) for r in by_period.values())):
             hourly[name] = {period: rates[0] for period, rates in by_period.items()}
 
     flat = sum(rate for rate in hourly.values() if not isinstance(rate, dict))

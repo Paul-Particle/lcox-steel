@@ -273,6 +273,101 @@ def add_contracted_power(n: pypsa.Network, meter: Meter, regime: dict) -> None:
     model.add_objective(model.objective.expression + (contracted * rate).sum(), overwrite=True)
 
 
+def _component_hourly_rate(n: pypsa.Network, meter: Meter, regime: dict, name: str) -> pd.Series:
+    """The €/MWh one component charges on the import, hour by hour: its part of
+    the hourly fee and of the regime, flat and by period, and its shares of the price."""
+    periods = run_periods(n, meter)
+    rate = pd.Series(0.0, index=n.snapshots)
+    hourly = (meter.area.charges.get("hourly_fee") or {}).get("components", {}).get(name)
+    if isinstance(hourly, dict):
+        rate += _tariff.hourly_by_period(hourly, periods, meter.area.area)
+    elif hourly:
+        rate += float(hourly)
+    parts = regime["components"].get(name) or {}
+    rate += float(parts.get("energy_eur_per_mwh", 0.0))
+    if parts.get(_tariff.BY_PERIOD):
+        rate += _tariff.hourly_by_period(parts[_tariff.BY_PERIOD], periods, meter.area.area)
+    shares = pd.Series(float(parts.get(_tariff.PRICE_SHARE, 0.0)), index=n.snapshots)
+    if parts.get(_tariff.PRICE_SHARE_BY_PERIOD):
+        shares += _tariff.hourly_by_period(parts[_tariff.PRICE_SHARE_BY_PERIOD], periods, meter.area.area)
+    return rate + shares * meter.price.reindex(n.snapshots)
+
+
+def _component_cost(n: pypsa.Network, meter: Meter, regime: dict, name: str):
+    """One component's €/yr as a linear expression of the solve's variables:
+    its rates on the import, its capacity rates on p_nom and on the powers
+    contracted below the top period, its fixed €/yr."""
+    model = n.model
+    flow = model.variables["Generator-p"].sel(name=meter.name)
+    p_nom = model.variables["Generator-p_nom"].sel(name=meter.name)
+    rate = xr.DataArray(_component_hourly_rate(n, meter, regime, name).values,
+                        coords={"snapshot": n.snapshots}, dims="snapshot")
+    cost = (flow * _weights(n) * rate).sum()
+    parts = regime["components"].get(name) or {}
+    on_p_nom = float(parts.get("capacity_eur_per_mw_per_year", 0.0))
+    by_period = parts.get(_tariff.CAPACITY_BY_PERIOD) or {}
+    if by_period:
+        order = _order(meter)
+        on_p_nom += float(by_period.get(order[-1], 0.0))
+        contracted = model.variables[f"{meter.name}_contracted_power"]
+        for period in order[:-1]:
+            if by_period.get(period):
+                cost = cost + float(by_period[period]) * contracted.sel(tariff_period=period, drop=True)
+    if on_p_nom:
+        cost = cost + on_p_nom * p_nom
+    return cost + float(parts.get("fixed_eur_per_year", 0.0))
+
+
+def add_floors(n: pypsa.Network, meter: Meter, regime: dict) -> None:
+    """Top each floored charge up to its floor. Call from extra_functionality, after `add_contracted_power`.
+
+    A floor (`min_eur_per_mwh`) says a charge comes to at least so much per
+    MWh imported: ESP's cargos, after the electro-intensive discount, and its
+    steel excise, at least 0.5 €/MWh each. For each, a top-up u ≥ 0 with
+
+        u ≥ floor × E − what the charge's components come to,
+
+    and u (and the shares charged on it: the excise on the cargos' top-up)
+    joins the objective. The solve keeps u as small as it may, so the plant
+    pays exactly the larger of the charge and its floor; still one LP. A
+    floor is on the year as a whole; the law's are on each bill.
+    """
+    floors = regime.get("floors") or []
+    if not floors:
+        return
+    model = n.model
+    flow = model.variables["Generator-p"].sel(name=meter.name)
+    energy = (flow * _weights(n)).sum()
+    top_ups = []  # (floor, its variable), in order
+    for floor in floors:
+        amount = sum(_component_cost(n, meter, regime, name) for name in floor["components"])
+        # What earlier floors' top-ups add to these components (the excise on the cargos').
+        for earlier, variable in top_ups:
+            on_top = sum(share for name, share in earlier["surcharges"].items() if name in floor["components"])
+            if on_top:
+                amount = amount + on_top * variable
+        top_up = model.add_variables(lower=0.0, name=f"{meter.name}_floor_{floor['name']}")
+        model.add_constraints(top_up + amount - float(floor[_tariff.MIN_EUR_PER_MWH]) * energy >= 0,
+                              name=f"{meter.name}_floor_{floor['name']}")
+        weight = 1.0 + sum(floor["surcharges"].values())
+        model.add_objective(model.objective.expression + weight * top_up, overwrite=True)
+        top_ups.append((floor, top_up))
+
+
+def floor_top_ups(floors: list[dict], amounts: dict[str, float], energy: float) -> list[dict]:
+    """What each floor topped its charge up by, €/yr, in order: the larger of 0
+    and floor × energy − what its components came to (`amounts`), the earlier
+    floors' surcharges on their top-ups counted, as the LP has it."""
+    done = []
+    for floor in floors:
+        amount = sum(amounts.get(name, 0.0) for name in floor["components"])
+        amount += sum(entry["top_up_eur_per_year"] * share for entry in done
+                      for name, share in entry["surcharges"].items() if name in floor["components"])
+        top_up = max(0.0, float(floor[_tariff.MIN_EUR_PER_MWH]) * energy - amount)
+        done.append({**floor, "amount_eur_per_year": amount, "top_up_eur_per_year": top_up})
+    return done
+
+
 def contracted_power_mw(n: pypsa.Network, meter: Meter) -> dict[str, float] | None:
     """The solved meter's contracted power per period, lowest first: each
     period's the highest import in its own and every lower period's hours (the
@@ -513,6 +608,7 @@ def solve_cheapest(n: pypsa.Network, run: str, meters: list[Meter], grid_cfg: di
             for name, regime in combo.items():
                 add_regime_bounds(n, by_name[name], regime)
                 add_contracted_power(n, by_name[name], regime)
+                add_floors(n, by_name[name], regime)
 
         status, condition = solve(n, extra)
         # A regime's bounds are hard constraints on top of the plant's fixed
@@ -620,13 +716,29 @@ def _meter_outcome(n: pypsa.Network, meter: Meter, regime: dict, grid_cfg: dict)
                                           if contracted else 0.0)
                                        + on_price(parts)
                                        + parts.get("fixed_eur_per_year", 0.0))})
+    # The floors (ESP: the cargos after the discount and the steel excise at
+    # least 0.5 €/MWh each): each top-up on a line of its own, under the
+    # charge it tops up, and the shares charged on it under theirs.
+    amounts: dict[str, float] = {}
+    for line in lines:
+        amounts[line["component"]] = amounts.get(line["component"], 0.0) + line["eur_per_year"]
+    floors = floor_top_ups(regime.get("floors") or [], amounts, energy)
+    for floor in floors:
+        if floor["top_up_eur_per_year"] > 0:
+            lines.append({"component": floor["name"], "national_term": terms.get(floor["name"]),
+                          "eur_per_year": floor["top_up_eur_per_year"], "floor_top_up": True})
+            for name, share in floor["surcharges"].items():
+                lines.append({"component": name, "national_term": terms.get(name),
+                              "eur_per_year": share * floor["top_up_eur_per_year"], "floor_top_up": True})
+    floor_total = sum(floor["top_up_eur_per_year"] * (1.0 + sum(floor["surcharges"].values())) for floor in floors)
     # The €/MWh on top of the market price, averaged over what the plant
     # imported: a time-of-use rate weighs each period by the energy drawn in it.
     hourly_mean = float(hourly["eur_per_mwh"]) + (
         per_period(hourly.get("eur_per_mwh_by_period")) / energy if energy > 0 else 0.0)
     # The shares of the price are part of the regime's own €/MWh on top.
+    # So are the floors' top-ups, charged per MWh imported.
     regime_mean = float(regime["energy_eur_per_mwh"]) + (
-        (per_period(regime.get("energy_by_period_eur_per_mwh")) + on_price(regime)) / energy
+        (per_period(regime.get("energy_by_period_eur_per_mwh")) + on_price(regime) + floor_total) / energy
         if energy > 0 else 0.0)
     connection = charges["connection"]
     annuity = connection_annuity(grid_cfg, meter.wacc)
@@ -655,6 +767,10 @@ def _meter_outcome(n: pypsa.Network, meter: Meter, regime: dict, grid_cfg: dict)
         "capacity_eur_per_mw_per_year": p_nom_capacity_eur_per_mw_per_year(meter, regime),
         # The power contracted for each tariff period, and the €/yr of the
         # other periods' rates, which no network cost carries.
+        # Each floor, what its charge came to and what it was topped up by;
+        # the top-ups (with the shares on them) are in no network cost.
+        "floors": floors,
+        "floor_top_up_eur_per_year": floor_total,
         "contracted_power": None if not contracted else {
             "order": meter.area.contracted_power_order, "mw": contracted,
             "capacity_by_period_eur_per_mw_per_year": capacity_by_period,
@@ -758,9 +874,10 @@ def contracted_outside_network(bill: dict) -> float:
 
 def outside_network_costs_eur_per_year(outcome: dict) -> float:
     """What the run was charged that no network cost carries: each meter's fixed
-    €/yr, connection lump sum and power contracted below the top tariff period,
-    and the charges on consumption."""
+    €/yr, connection lump sum, power contracted below the top tariff period and
+    floors' top-ups, and the charges on consumption."""
     meters = sum(bill["fixed_eur_per_year"] + bill["connection"]["lump_sum_eur_per_year"]
-                 + contracted_outside_network(bill) for bill in outcome["meters"].values())
+                 + contracted_outside_network(bill) + float(bill.get("floor_top_up_eur_per_year") or 0.0)
+                 for bill in outcome["meters"].values())
     consumption = sum(entry["eur_per_year"] for entry in outcome["consumption"].values())
     return meters + consumption
