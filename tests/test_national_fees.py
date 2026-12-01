@@ -357,3 +357,63 @@ def test_a_dear_period_moves_the_import_out_of_its_hours():
     dear, _ = _solve(area=_period_area({"morning": 200.0, "afternoon": 0.0}))
     mornings = INDEX.hour < 12
     assert dear.generators_t.p["grid_import"][mornings].sum() < cheap.generators_t.p["grid_import"][mornings].sum()
+
+
+# Power rates by period, as Spain's peajes and cargos power rates: a power
+# contracted for each period, mornings ≤ afternoons, the afternoons' the
+# connection's size. PRICE makes the mornings cheap, so a plant left alone
+# imports most in them; a dear morning power rate makes it contract less there.
+AFTERNOON_POWER = 5_000.0
+
+
+def _contracted_area(morning_power: float) -> national_fees.Area:
+    sheet = _sheet(
+        _row("power_fee", "fee_eur_per_mw_per_year", morning_power, period="morning"),
+        _row("power_fee", "fee_eur_per_mw_per_year", AFTERNOON_POWER, period="afternoon"),
+        _row("electricity_fee", "fee_eur_per_mwh", 1.0),
+    )
+    charges = {"area": "DEU", "source": "test", "consumer": "iron_steel", "national_terms": {},
+               "period_calendar": HALVES, _tariff.CONTRACTED_POWER_ORDER: ["morning", "afternoon"],
+               **_tariff._consumer_charges(sheet, "iron_steel", "test")}
+    table, metadata = _tariff.charges_frame(charges, INDEX)
+    return national_fees.Area("DEU", metadata, table[_tariff.FEE_COLUMN], None, table[_tariff.PERIOD_COLUMN])
+
+
+def test_power_rates_by_period_bill_the_power_contracted_for_each_period():
+    morning_power = 200_000.0
+    n, outcome = _solve(area=_contracted_area(morning_power))
+    bill = outcome["meters"]["grid_import"]
+    flow = n.generators_t.p["grid_import"]
+    contracted = bill["contracted_power"]["mw"]
+    # The mornings' contracted power is their highest import; the afternoons'
+    # is the connection's size, which carries their rate as a capital cost.
+    assert contracted["morning"] == pytest.approx(float(flow[INDEX.hour < 12].max()))
+    assert contracted["afternoon"] == pytest.approx(bill["p_nom_mw"])
+    assert contracted["morning"] <= contracted["afternoon"] * (1 + 1e-9)
+    assert bill["capacity_eur_per_mw_per_year"] == AFTERNOON_POWER
+    assert bill["contracted_power"]["eur_per_year_outside_network"] == pytest.approx(
+        morning_power * contracted["morning"])
+    line = next(line for line in bill["charges"] if line["component"] == "power_fee")
+    assert line["eur_per_year"] == pytest.approx(morning_power * contracted["morning"]
+                                                 + AFTERNOON_POWER * contracted["afternoon"])
+    assert bill["bill_eur_per_year"] == pytest.approx(sum(line["eur_per_year"] for line in bill["charges"]))
+    # The mornings' power is in the objective, not in a network cost: the meta
+    # carries it, and the kept cost and the report's total still add up.
+    outside = national_fees.outside_network_costs_eur_per_year(outcome)
+    assert _network_costs(n) + outside == pytest.approx(_kept_total(outcome), rel=1e-9)
+    run = {"run": "DEU", "origin": "DEU", "destination": "DEU", "route": "h2-dri-eaf",
+           "start_date": "20250301", "end_date": "20250302"}
+    summary = extract_summary(n, "national", run, TEMPLATE)
+    assert summary["total_annual_cost_meur"] * 1e6 == pytest.approx(_kept_total(outcome), rel=1e-9)
+
+
+def test_a_dear_periods_power_rate_lowers_the_power_contracted_for_it():
+    cheap, cheap_outcome = _solve(area=_contracted_area(0.0))
+    # Dear enough to outweigh what moving the import out of the cheap mornings
+    # costs: 90 €/MWh more for each MWh moved, in each of the 12 hours a day.
+    dear, dear_outcome = _solve(area=_contracted_area(2_000_000.0))
+    mornings = INDEX.hour < 12
+    assert (dear.generators_t.p["grid_import"][mornings].max()
+            < cheap.generators_t.p["grid_import"][mornings].max())
+    dear_power = dear_outcome["meters"]["grid_import"]["contracted_power"]["mw"]
+    assert dear_power["morning"] < dear_power["afternoon"]

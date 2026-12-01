@@ -90,8 +90,13 @@ Where the regimes come from, in the tariff sheet's terms:
   parquet's hourly fee column, each hour at its period's rate; where a
   discount makes them differ (ESP's cargos energy rates), they stay in the
   regimes and the solve prices each hour from the parquet's period column.
-  Per-period power rates, with their contracted power per period, are not
-  modelled yet.
+  A €/MW/yr row may name a period too (ESP's peajes and cargos power rates):
+  it is charged on the power the plant contracts for that period, which the
+  solve chooses (scripts/solve/national_fees.py, `add_contracted_power`). The
+  settings sheet's `contracted_power_order` says how the contracted powers
+  rise, P1 ≤ P2 ≤ … ≤ P6 for ESP; the last is the connection's size p_nom,
+  as it bounds every hour's import, and each other period's is a variable
+  of its own that bounds the import in that period's hours.
 
 What stays out of the regimes:
 
@@ -142,6 +147,7 @@ PEAK_IMPORT = "peak_import_eur_per_mw_per_year"  # per MW imported on average in
 CONNECTION = ("connection_capex_eur", "connection_capex_eur_per_mw")  # paid once for the connection
 # The key a component's €/MWh by tariff period sits under, in a regime and in the hourly fee.
 BY_PERIOD = "energy_eur_per_mwh_by_period"
+CAPACITY_BY_PERIOD = "capacity_eur_per_mw_per_year_by_period"
 
 # The unit the `unit` column must give for each model_variable. A check, not a
 # conversion: the workbook converts to these units itself, and a row in any
@@ -159,11 +165,11 @@ UNITS = {
     "connection_capex_eur_per_mw": "EUR/MW",
 }
 # What the `period` column can hold a rate for so far: a €/MWh, charged on the
-# import in that period's hours (see read_period_calendar). A row of any other
+# import in that period's hours (see read_period_calendar), and a €/MW/yr,
+# charged on the power contracted for that period. A row of any other
 # model_variable that fills it is refused rather than read as if its time
-# window were not there; ESP's per-period power rates, losses and shares wait
-# for it.
-PERIOD_VARIABLES = (ENERGY,)
+# window were not there; ESP's losses by period wait for it.
+PERIOD_VARIABLES = (ENERGY, CAPACITY)
 # The calendar sheets (see read_offpeak_calendar, read_peak_calendar,
 # read_period_calendar). The day types a period row may name: a public holiday
 # is a holiday whatever weekday it falls on, any other Saturday or Sunday a
@@ -198,15 +204,20 @@ class Regime:
     # €/MWh on the import in each tariff period's hours, on top of energy_eur_per_mwh
     # (ESP's peajes and cargos energy rates: P1 to P6); empty for a tariff without periods.
     energy_by_period: dict = field(default_factory=dict)
+    # €/MW/yr on the power contracted for each tariff period (ESP's peajes and
+    # cargos power rates), on top of capacity_eur_per_mw_per_year, which is on p_nom.
+    capacity_by_period: dict = field(default_factory=dict)
     components: dict = field(default_factory=dict)
 
-    def add(self, component: str, capacity=0.0, energy=0.0, fixed=0.0, by_period=None) -> None:
+    def add(self, component: str, capacity=0.0, energy=0.0, fixed=0.0, by_period=None,
+            capacity_by_period=None) -> None:
         """Add one component's rates to the regime.
 
         The totals are what the solve prices; `components` keeps the same
         numbers by component, for the report's list of charges. Both grow
         together here, so the components always add up to the totals.
-        `by_period` is a €/MWh for each period the component names.
+        `by_period` is a €/MWh for each period the component names,
+        `capacity_by_period` a €/MW/yr.
         """
         self.capacity_eur_per_mw_per_year += capacity
         self.energy_eur_per_mwh += energy
@@ -218,10 +229,12 @@ class Regime:
         entry["capacity_eur_per_mw_per_year"] += capacity
         entry["energy_eur_per_mwh"] += energy
         entry["fixed_eur_per_year"] += fixed
-        for period, rate in (by_period or {}).items():
-            self.energy_by_period[period] = self.energy_by_period.get(period, 0.0) + rate
-            own = entry.setdefault(BY_PERIOD, {})
-            own[period] = own.get(period, 0.0) + rate
+        for total, key, rates in ((self.energy_by_period, BY_PERIOD, by_period),
+                                  (self.capacity_by_period, CAPACITY_BY_PERIOD, capacity_by_period)):
+            for period, rate in (rates or {}).items():
+                total[period] = total.get(period, 0.0) + rate
+                own = entry.setdefault(key, {})
+                own[period] = own.get(period, 0.0) + rate
 
     def to_dict(self) -> dict:
         # Drop components that add nothing, so the YAML shows what is billed. A
@@ -249,6 +262,8 @@ class Regime:
             "energy_eur_per_mwh": _num(self.energy_eur_per_mwh),
             "fixed_eur_per_year": _num(self.fixed_eur_per_year),
             "energy_by_period_eur_per_mwh": {period: _num(rate) for period, rate in self.energy_by_period.items()},
+            "capacity_by_period_eur_per_mw_per_year": {period: _num(rate)
+                                                       for period, rate in self.capacity_by_period.items()},
             "components": components,
         }
 
@@ -641,8 +656,9 @@ def _component_terms(rows: pd.DataFrame, band, segment, source: str) -> dict:
                 f"its h ranges must cover every hour band"
             )
         # A component with rates by tariff period (ESP's peajes: one row per
-        # period) has one flat €/MWh per period in the band; a period it names
-        # no row for charges nothing. Its rows all name a period, or none do.
+        # period) has one flat rate per period in the band, a €/MWh or a
+        # €/MW/yr; a period it names no row for charges nothing. Its rows all
+        # name a period, or none do, and all charge the same kind of rate.
         timed = [row for row in in_band if pd.notna(row.period)]
         if timed:
             if len(timed) != len(in_band):
@@ -656,7 +672,10 @@ def _component_terms(rows: pd.DataFrame, band, segment, source: str) -> dict:
                     raise ValueError(f"{source}: {component} has more than one rate for period {row.period} "
                                      f"in {band[0]:g}–{band[1]:g} h")
                 by_period[row.period] = row.value
-            terms[component] = {"by_period": by_period}
+            kinds = {row.model_variable for row in timed}
+            if len(kinds) > 1:
+                raise ValueError(f"{source}: {component}'s rows by period mix {sorted(kinds)}")
+            terms[component] = {"capacity_by_period" if kinds == {CAPACITY} else "by_period": by_period}
             continue
         # A component is either one flat rate in the band, or a set of tiers.
         # Two flat rates in the same band would leave it unclear which applies.
@@ -818,6 +837,8 @@ def build_regimes(rows: pd.DataFrame, source: str) -> list[Regime]:
                 energy=parts.get("energy", 0.0) * factor,
                 fixed=parts.get("fixed", 0.0) * factor,
                 by_period={period: rate * factor for period, rate in parts.get("by_period", {}).items()},
+                capacity_by_period={period: rate * factor
+                                    for period, rate in parts.get("capacity_by_period", {}).items()},
             )
         # A share names no other share (see `billed`), so the order they are
         # added in does not matter. A share of rates by period is a rate by
@@ -825,16 +846,19 @@ def build_regimes(rows: pd.DataFrame, source: str) -> list[Regime]:
         for row in shares.itertuples():
             of = [piece.components[name] for name in _applies_to(row.applies_to)]
             share = row.value / 100.0
-            by_period = {}
+            by_period, capacity_by_period = {}, {}
             for parts in of:
                 for period, rate in parts.get(BY_PERIOD, {}).items():
                     by_period[period] = by_period.get(period, 0.0) + share * rate
+                for period, rate in parts.get(CAPACITY_BY_PERIOD, {}).items():
+                    capacity_by_period[period] = capacity_by_period.get(period, 0.0) + share * rate
             piece.add(
                 row.component,
                 capacity=share * sum(parts["capacity_eur_per_mw_per_year"] for parts in of),
                 energy=share * sum(parts["energy_eur_per_mwh"] for parts in of),
                 fixed=share * sum(parts["fixed_eur_per_year"] for parts in of),
                 by_period=by_period,
+                capacity_by_period=capacity_by_period,
             )
         return piece
 
@@ -900,13 +924,16 @@ def _no_dearer(cheaper: Regime, than: Regime) -> bool:
     negative; checked rather than assumed, as only then may the dearer regime
     be dropped unsolved.
     """
-    periods = set(cheaper.energy_by_period) | set(than.energy_by_period)
     tolerance = 1e-9
+
+    def below(mine: dict, theirs: dict) -> bool:
+        return all(mine.get(p, 0.0) <= theirs.get(p, 0.0) + tolerance for p in set(mine) | set(theirs))
+
     return (cheaper.capacity_eur_per_mw_per_year <= than.capacity_eur_per_mw_per_year + tolerance
             and cheaper.energy_eur_per_mwh <= than.energy_eur_per_mwh + tolerance
             and cheaper.fixed_eur_per_year <= than.fixed_eur_per_year + tolerance
-            and all(cheaper.energy_by_period.get(p, 0.0) <= than.energy_by_period.get(p, 0.0) + tolerance
-                    for p in periods))
+            and below(cheaper.energy_by_period, than.energy_by_period)
+            and below(cheaper.capacity_by_period, than.capacity_by_period))
 
 
 def _connection(rows: pd.DataFrame) -> dict:
@@ -984,6 +1011,27 @@ def read_utilisation_window(sheets: dict, source: str) -> int | None:
     return None if hours == 1 else int(hours)
 
 
+# The settings sheet's row for the order the contracted powers of a tariff
+# with power rates by period rise in (ESP: "P1, P2, P3, P4, P5, P6", as the
+# law requires P1 ≤ P2 ≤ … ≤ P6). The last is the connection's size.
+CONTRACTED_POWER_ORDER = "contracted_power_order"
+
+
+def read_contracted_power_order(sheets: dict, source: str) -> list[str] | None:
+    """The settings sheet's `contracted_power_order` as period names, lowest
+    first; None where the row is missing or empty."""
+    settings = sheets.get(SETTINGS_SHEET)
+    if settings is None:
+        return None
+    found = settings.loc[settings["name"] == CONTRACTED_POWER_ORDER, "value"]
+    if found.empty or pd.isna(found.iloc[0]) or not str(found.iloc[0]).strip():
+        return None
+    order = [name.strip() for name in str(found.iloc[0]).split(",") if name.strip()]
+    if len(set(order)) != len(order):
+        raise ValueError(f"{source}: {CONTRACTED_POWER_ORDER} {found.iloc[0]!r} names a period twice")
+    return order
+
+
 def build_charges(path: Path, area: str) -> dict:
     """One area's charges as the dict written to resources/electricity_charges/{area}.yaml.
 
@@ -1038,6 +1086,20 @@ def build_charges(path: Path, area: str) -> dict:
         unknown = sorted(set(named) - {row["period"] for row in period_calendar["periods"]})
         if unknown:
             raise ValueError(f"{source}: the tariff names periods {unknown} that the {PERIODS_SHEET} sheet has no hours for")
+    # Power rates by period are charged on a contracted power per period, which
+    # needs the order they rise in, over every period of the calendar: a
+    # period left out would leave its hours' import unbounded by any of them.
+    order = read_contracted_power_order(sheets, source)
+    contracted = any(regime["capacity_by_period_eur_per_mw_per_year"]
+                     for own in priced.values() for regime in own["grid"]["regimes"])
+    if contracted:
+        if order is None:
+            raise ValueError(f"{source}: the tariff has power rates by period, but the settings sheet has no "
+                             f"{CONTRACTED_POWER_ORDER} that says how the contracted powers rise (ESP: P1, ..., P6)")
+        calendar_periods = {row["period"] for row in period_calendar["periods"]}
+        if set(order) != calendar_periods:
+            raise ValueError(f"{source}: {CONTRACTED_POWER_ORDER} {order} must name each period of the "
+                             f"{PERIODS_SHEET} sheet once, {sorted(calendar_periods)}")
 
     return {
         "area": area,
@@ -1046,6 +1108,7 @@ def build_charges(path: Path, area: str) -> dict:
         "offpeak_calendar": calendar,
         "peak_calendar": peak_calendar,
         "period_calendar": period_calendar,
+        CONTRACTED_POWER_ORDER: order if contracted else None,
         UTILISATION_WINDOW: read_utilisation_window(sheets, source),
         "consumers": priced,
     }
@@ -1056,7 +1119,8 @@ def default_charges(area: str) -> dict:
     the config's `grid` block, and nothing is charged on consumption, whichever
     consumer the run is charged as."""
     return {"area": area, "source": "config", "national_terms": {}, "offpeak_calendar": None,
-            "peak_calendar": None, "period_calendar": None, UTILISATION_WINDOW: None, "consumers": None}
+            "peak_calendar": None, "period_calendar": None, CONTRACTED_POWER_ORDER: None,
+            UTILISATION_WINDOW: None, "consumers": None}
 
 
 def for_consumer(charges: dict | None, consumer: str) -> dict | None:
@@ -1073,6 +1137,7 @@ def for_consumer(charges: dict | None, consumer: str) -> dict | None:
             "offpeak_calendar": charges.get("offpeak_calendar"),
             "peak_calendar": charges.get("peak_calendar"),
             "period_calendar": charges.get("period_calendar"),
+            CONTRACTED_POWER_ORDER: charges.get(CONTRACTED_POWER_ORDER),
             UTILISATION_WINDOW: charges.get(UTILISATION_WINDOW)}
     if charges.get("consumers") is None:
         return {**flat, "grid": {"regimes": None},
