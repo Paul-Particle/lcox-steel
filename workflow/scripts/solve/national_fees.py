@@ -322,13 +322,15 @@ def add_floors(n: pypsa.Network, meter: Meter, regime: dict) -> None:
     """Top each floored charge up to its floor. Call from extra_functionality, after `add_contracted_power`.
 
     A floor (`min_eur_per_mwh`) says a charge comes to at least so much per
-    MWh imported: ESP's cargos, after the electro-intensive discount, and its
-    steel excise, at least 0.5 €/MWh each. For each, a top-up u ≥ 0 with
+    MWh imported: ESP's steel excise at least 0.5 €/MWh, and the eligible
+    cargos the electro-intensive grant leaves the plant to bear (60.25 % of
+    the cargos, of which the grant takes 85 %) at least 0.5 €/MWh as well,
+    the other 39.75 % paid in full on top. For each, a top-up u ≥ 0 with
 
-        u ≥ floor × E − what the charge's components come to,
+        u ≥ floor × E − floored_share × what the charge's components come to,
 
-    and u (and the shares charged on it: the excise on the cargos' top-up)
-    joins the objective. The solve keeps u as small as it may, so the plant
+    and u (and any share charged on it) joins the objective. ESP's grant is
+    paid after the bill, so the excise is not charged on its top-up. The solve keeps u as small as it may, so the plant
     pays exactly the larger of the charge and its floor; still one LP. A
     floor is on the year as a whole; the law's are on each bill.
     """
@@ -340,7 +342,8 @@ def add_floors(n: pypsa.Network, meter: Meter, regime: dict) -> None:
     energy = (flow * _weights(n)).sum()
     top_ups = []  # (floor, its variable), in order
     for floor in floors:
-        amount = sum(_component_cost(n, meter, regime, name) for name in floor["components"])
+        amount = float(floor.get("floored_share", 1.0)) * sum(
+            _component_cost(n, meter, regime, name) for name in floor["components"])
         # What earlier floors' top-ups add to these components (the excise on the cargos').
         for earlier, variable in top_ups:
             on_top = sum(share for name, share in earlier["surcharges"].items() if name in floor["components"])
@@ -360,7 +363,7 @@ def floor_top_ups(floors: list[dict], amounts: dict[str, float], energy: float) 
     floors' surcharges on their top-ups counted, as the LP has it."""
     done = []
     for floor in floors:
-        amount = sum(amounts.get(name, 0.0) for name in floor["components"])
+        amount = float(floor.get("floored_share", 1.0)) * sum(amounts.get(name, 0.0) for name in floor["components"])
         amount += sum(entry["top_up_eur_per_year"] * share for entry in done
                       for name, share in entry["surcharges"].items() if name in floor["components"])
         top_up = max(0.0, float(floor[_tariff.MIN_EUR_PER_MWH]) * energy - amount)
