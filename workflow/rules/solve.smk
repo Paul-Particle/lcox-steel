@@ -44,5 +44,8 @@ rule solve_network:
         network="results/{scenario}/.runs/{scenario}_{run}/outputs/{scenario}_{run}.nc",
     log:
         "logs/solve_network/{scenario}/{run}.log",
+    resources:
+        # Peak seen ~5 GB (HiPO); one at a time within the profile's 8000.
+        mem_mb=5000,
     script:
         "../scripts/solve/solve_network.py"

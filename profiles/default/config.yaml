@@ -9,6 +9,15 @@
 # via the `log:` directive on each rule.
 
 cores: 4
+# Memory budget the scheduler shares out between running jobs (MB). Keep it
+# well under the WSL VM's `memory=` in .wslconfig (12 GB) so VS Code and
+# Claude still fit. Heavy rules state their need via `resources: mem_mb=`;
+# every other rule counts as 1000. Without this, 4 cores meant 4 big jobs at
+# once, which filled the VM and froze WSL (2026-12-02).
+resources:
+  - mem_mb=8000
+default-resources:
+  - mem_mb=1000
 keep-going: true
 rerun-incomplete: true
 rerun-triggers:

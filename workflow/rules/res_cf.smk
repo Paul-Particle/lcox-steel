@@ -102,6 +102,11 @@ rule retrieve_area_cutout:
         cds_poll_interval_s=lookup(dpath="res_cf/cutout/cds_poll_interval_s", within=config),
         cache_warn_size_gb=lookup(dpath="res_cf/cutout/cache_warn_size_gb", within=config),
         min_free_disk_gb=lookup(dpath="res_cf/cutout/min_free_disk_gb", within=config),
+    resources:
+        # Reads/writes a cutout (up to ~9 GB on disk). 4000 let two run at once,
+        # and the big areas (AUS, BR_*) then failed with errno 12 / NetCDF HDF
+        # error. 7000 runs them one at a time, beside one small job.
+        mem_mb=7000,
     script:
         "../scripts/res_cf/c_retrieve_area_cutout.py"
 
@@ -128,6 +133,11 @@ rule area_average:
         wind_cf=lookup(dpath="res_cf/wind_cf", within=config),
         min_land_fraction=lookup(dpath="res_cf/min_land_fraction", within=config),
         eligibility_source=lookup(dpath="res_cf/eligibility_source", within=config),
+    resources:
+        # Reads/writes a cutout (up to ~9 GB on disk). 4000 let two run at once,
+        # and the big areas (AUS, BR_*) then failed with errno 12 / NetCDF HDF
+        # error. 7000 runs them one at a time, beside one small job.
+        mem_mb=7000,
     script:
         "../scripts/res_cf/d1_area_average.py"
 
@@ -153,6 +163,11 @@ rule bestsite_p95:
         spatial_matching_res_mix=lookup(
             dpath="res_cf/spatial_matching_res_mix", within=config
         ),
+    resources:
+        # Reads/writes a cutout (up to ~9 GB on disk). 4000 let two run at once,
+        # and the big areas (AUS, BR_*) then failed with errno 12 / NetCDF HDF
+        # error. 7000 runs them one at a time, beside one small job.
+        mem_mb=7000,
     script:
         "../scripts/res_cf/d2_bestsite_p95.py"
 
@@ -171,6 +186,11 @@ rule anchor_colo:
     params:
         region=lookup(dpath="areas/{area}/region", within=config),
         anchor_colocation=lookup(dpath="res_cf/anchor_colocation", within=config),
+    resources:
+        # Reads/writes a cutout (up to ~9 GB on disk). 4000 let two run at once,
+        # and the big areas (AUS, BR_*) then failed with errno 12 / NetCDF HDF
+        # error. 7000 runs them one at a time, beside one small job.
+        mem_mb=7000,
     script:
         "../scripts/res_cf/d3_anchor_colo.py"
 
@@ -188,6 +208,11 @@ rule tilt_mix:
     params:
         pv_panel=lookup(dpath="res_cf/pv_panel", within=config),
         region=lookup(dpath="areas/{area}/region", within=config),
+    resources:
+        # Reads/writes a cutout (up to ~9 GB on disk). 4000 let two run at once,
+        # and the big areas (AUS, BR_*) then failed with errno 12 / NetCDF HDF
+        # error. 7000 runs them one at a time, beside one small job.
+        mem_mb=7000,
     script:
         "../scripts/res_cf/d4_tilt_mix.py"
 
@@ -212,5 +237,10 @@ rule multi:
         pv_panel=lookup(dpath="res_cf/pv_panel", within=config),
         pv_orientation=lookup(dpath="res_cf/pv_orientation", within=config),
         wind_cf=lookup(dpath="res_cf/wind_cf", within=config),
+    resources:
+        # Reads/writes a cutout (up to ~9 GB on disk). 4000 let two run at once,
+        # and the big areas (AUS, BR_*) then failed with errno 12 / NetCDF HDF
+        # error. 7000 runs them one at a time, beside one small job.
+        mem_mb=7000,
     script:
         "../scripts/res_cf/d5_multi.py"
