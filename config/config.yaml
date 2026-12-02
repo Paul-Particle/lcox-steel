@@ -33,7 +33,14 @@ inputs:
 # the tolerance HiGHS checks the final solution against, so the check after
 # postsolve passes. More static regularisation keeps HiPO's linear algebra
 # accurate near the optimum, and if it still breaks down there, HiPO offers its
-# best iterate to that check, not its last.
+# best iterate to that check, not its last. A national-charges run's yearly
+# charges per MW put costs up to ~1e6 against right-hand sides of ~1e3, and HiPO's
+# steps then shrink until even the progress test calls it stalled (DEU's first
+# tariff regime ended "Unknown"). Costs divided by 2^10 inside the solver, which
+# is exact and leaves the optimum and the reported objective as they were, bring
+# the two sides to one scale, and a progress test of 5 % instead of 10 % keeps a
+# slow run going. With both, every regime of the DEU pilot solved in 17-85 s
+# (simplex: ~6 min each), the first to the simplex optimum's tenth digit.
 solving:
   hipo_fork:
     enabled: false
@@ -41,12 +48,13 @@ solving:
       solver: hipo
       run_crossover: "off"
       hipo_correctors: 3
-      hipo_stagnation_min_progress: 0.1
+      hipo_stagnation_min_progress: 0.05
       hipo_feasibility_tolerance_factor: 0.1
       hipo_primal_regularisation: 1.0e-10
       hipo_dual_regularisation: 1.0e-8
       hipo_check_best_iterate: true
       ipm_iteration_limit: 500
+      user_objective_scale: -10
 
 entsoe:
   # Per-(area, data_type) downloads are pulled on demand by the scenario tables;
