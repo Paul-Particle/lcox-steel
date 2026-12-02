@@ -523,7 +523,15 @@ def add_regime_bounds(n: pypsa.Network, meter: Meter, regime: dict) -> None:
                                  f"{window}-hour window its utilisation hours are measured over")
             # Each full window's import sum, from the window's last hour on.
             windows = flow.rolling(snapshot=window).sum().isel(snapshot=slice(window - 1, None))
-            model.add_constraints(energy - (h_min / window) * windows >= 0, name=f"{tag}_h_min")
+            # P_W as its own variable, at least every window's average, and E ≥
+            # h_min · P_W once. Writing E ≥ h_min · window average per window
+            # instead puts all of E's hours into every one of the ~8737 rows: 77
+            # million nonzeros for a year, 11 GB, more than the VM has. This
+            # way each window row holds W + 1 terms. Same feasible set: P_W can
+            # always sit at the highest window average.
+            window_peak = model.add_variables(lower=0.0, name=f"{tag}_window_peak")
+            model.add_constraints((1.0 / window) * windows - window_peak <= 0, name=f"{tag}_window_peak")
+            model.add_constraints(energy - h_min * window_peak >= 0, name=f"{tag}_h_min")
     if e_min > 0.0:
         model.add_constraints(energy >= e_min, name=f"{tag}_e_min")
     if e_max < math.inf:
