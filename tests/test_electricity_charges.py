@@ -862,13 +862,14 @@ SPANISH_FLOORS = _sheet(
 
 def test_each_regime_carries_the_floors_that_hold_in_it():
     regimes = {regime.name: regime for regime in _regimes(SPANISH_FLOORS)}
-    excise_floor = {"name": "excise", "components": ["excise"], "min_eur_per_mwh": 0.5, "surcharges": {}}
+    excise_floor = {"name": "excise", "components": ["excise"], "min_eur_per_mwh": 0.5, "floored_share": 1.0,
+                    "surcharges": {}}
     # The excise's floor holds in every regime, the cargos' only with the discount,
     # and the excise is charged on the cargos' top-up too.
     assert regimes["h0-"].floors == [excise_floor]
     assert regimes["system_charges_discount_h0-_e1000-_op0.46-"].floors == [
         {"name": "system_charges_discount", "components": ["system_charges_electricity_fee"],
-         "min_eur_per_mwh": 0.5, "surcharges": {"excise": pytest.approx(EXCISE / 100)}},
+         "min_eur_per_mwh": 0.5, "floored_share": 1.0, "surcharges": {"excise": pytest.approx(EXCISE / 100)}},
         excise_floor]
 
 
@@ -911,3 +912,59 @@ def test_a_component_alike_in_every_regime_flat_and_by_period_moves_its_flat_rat
     assert regime["components"]["excise"][_tariff.BY_PERIOD] == pytest.approx(
         {p: 0.05 * rate for p, rate in zip(P, PEAJES)})
     assert regime["energy_by_period_eur_per_mwh"] == pytest.approx({p: 0.05 * rate for p, rate in zip(P, PEAJES)})
+
+
+
+# ESP's electro-intensive aid is a grant paid after the bill, on the 60.25 % of
+# the cargos that are eligible, which the plant must still bear at 0.5 €/MWh.
+SPANISH_GRANT = SPANISH_FLOORS.copy()
+SPANISH_GRANT["params"] = SPANISH_GRANT["params"].astype(object)
+SPANISH_GRANT.loc[SPANISH_GRANT["component"] == "system_charges_discount", "params"] = \
+    "min_eur_per_mwh=0.5; eligible_share=0.6025; grant=true"
+
+
+def test_a_grants_floor_is_on_the_eligible_part_it_leaves_and_carries_no_surcharge():
+    regimes = {regime.name: regime for regime in _regimes(SPANISH_GRANT)}
+    floor = regimes["system_charges_discount_h0-_e1000-_op0.46-"].floors[0]
+    # The 85 % comes off the eligible 60.25 % alone: 0.090375 of the full
+    # cargos is left of it, of the 0.487875 the discount leaves.
+    assert floor["floored_share"] == pytest.approx((0.6025 - 0.6025 * 0.85) / 0.487875)
+    assert floor["surcharges"] == {}
+
+
+def test_a_share_is_charged_on_the_bill_before_a_grant():
+    """The excise is on the full cargos: the same in both regimes."""
+    regimes = {regime.name: regime for regime in _regimes(SPANISH_GRANT)}
+    base, granted = regimes["h0-"], regimes["system_charges_discount_h0-_e1000-_op0.46-"]
+    full = {p: EXCISE / 100 * rate for p, rate in zip(P, CARGOS)}
+    assert granted.components["excise"][_tariff.BY_PERIOD] == pytest.approx(full)
+    assert base.components["excise"][_tariff.BY_PERIOD] == pytest.approx(full)
+    # The cargos themselves are discounted all the same.
+    assert granted.components["system_charges_electricity_fee"][_tariff.BY_PERIOD] == pytest.approx(
+        {p: 0.487875 * rate for p, rate in zip(P, CARGOS)})
+
+
+def test_without_a_grant_the_share_is_on_the_discounted_charges():
+    regimes = {regime.name: regime for regime in _regimes(SPANISH_FLOORS)}
+    granted = regimes["system_charges_discount_h0-_e1000-_op0.46-"]
+    assert granted.components["excise"][_tariff.BY_PERIOD] == pytest.approx(
+        {p: EXCISE / 100 * 0.487875 * rate for p, rate in zip(P, CARGOS)})
+
+
+@pytest.mark.parametrize("params, match", [
+    ("min_eur_per_mwh=0.5; eligible_share=0.4", "must lie between"),   # takes off more than is eligible
+    ("eligible_share=0.6025", "only a discount with a min_eur_per_mwh"),
+    ("grant=maybe", "must be true or false"),
+])
+def test_wrong_grant_params_are_refused(params, match):
+    sheet = SPANISH_GRANT.copy()
+    sheet.loc[sheet["component"] == "system_charges_discount", "params"] = params
+    with pytest.raises(ValueError, match=match):
+        _regimes(sheet)
+
+
+def test_a_grant_on_a_share_is_refused():
+    sheet = SPANISH_GRANT.copy()
+    sheet.loc[sheet["component"] == "excise", "params"] = "grant=true"
+    with pytest.raises(ValueError, match="only a discount may have"):
+        _regimes(sheet)

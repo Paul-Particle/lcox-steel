@@ -541,3 +541,44 @@ def test_a_discount_whose_floor_outweighs_it_loses_to_the_base_regime():
     """A floor of 20 €/MWh on a 10 €/MWh fee: the discount is dearer and the base regime is kept."""
     _, outcome = _solve(area=_floored_area(rebate_floor=20.0))
     assert outcome["meters"]["grid_import"]["regime"] == "h0-"
+
+
+
+def _grant_area(floor: float) -> national_fees.Area:
+    """A 10 €/MWh fee of which 60 % is eligible for a grant of 85 %, paid after
+    the bill and leaving at least `floor` €/MWh of the eligible part, and a 1 %
+    tax on the bill."""
+    sheet = _sheet(
+        _row("fee", "fee_eur_per_mwh", FEE),
+        _row("rebate", "multiplier", 1 - 0.6 * 0.85, applies_to="fee",
+             params=f"min_eur_per_mwh={floor}; eligible_share=0.6; grant=true"),
+        _row("tax", "percent_of", 1.0, applies_to="fee"),
+    )
+    sheet["params"] = sheet["params"].astype(object)
+    charges = {"area": "DEU", "source": "test", "consumer": "iron_steel", "national_terms": {},
+               **_tariff._consumer_charges(sheet, "iron_steel", "test")}
+    table, metadata = _tariff.charges_frame(charges, INDEX)
+    return national_fees.Area("DEU", metadata, table[_tariff.FEE_COLUMN])
+
+
+def test_a_grants_floor_leaves_the_eligible_part_at_its_minimum_and_the_rest_in_full():
+    """Of the 10 €/MWh, 4 are not eligible and paid in full; the grant would
+    leave 0.9 of the eligible 6, its floor makes it 2: 6 €/MWh in all, as the
+    law's 0.4 × fee + floor. The tax is on the full fee, not on the top-up."""
+    n, outcome = _solve(area=_grant_area(2.0))
+    bill = outcome["meters"]["grid_import"]
+    energy = bill["energy_mwh_per_year"]
+    assert bill["regime"] == "rebate_h0-_e1000-"
+    lines = _lines(bill)
+    assert lines["fee"] + lines["rebate"] == pytest.approx((0.4 * FEE + 2.0) * energy)
+    assert lines["tax"] == pytest.approx(0.01 * FEE * energy)
+    assert bill["bill_eur_per_year"] == pytest.approx((0.4 * FEE + 2.0 + 0.01 * FEE) * energy)
+    _closes(n, outcome)
+
+
+def test_a_grant_whose_eligible_part_stays_above_its_floor_is_taken_in_full():
+    n, outcome = _solve(area=_grant_area(0.5))
+    bill = outcome["meters"]["grid_import"]
+    assert bill["floor_top_up_eur_per_year"] == 0
+    assert _lines(bill)["fee"] == pytest.approx((1 - 0.6 * 0.85) * FEE * bill["energy_mwh_per_year"])
+    _closes(n, outcome)

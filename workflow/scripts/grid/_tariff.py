@@ -195,7 +195,15 @@ DAYTYPES = ("weekday", "weekend", "holiday")
 # to, is at least this per MWh imported (ESP: 0.5 €/MWh on the cargos after
 # the electro-intensive discount, and on the steel excise).
 MIN_EUR_PER_MWH = "min_eur_per_mwh"
-KNOWN_PARAMS = ("one_of", MIN_EUR_PER_MWH)
+# On a discount with a floor: the share of its components' undiscounted cost
+# that is eligible, which the floor is on (ESP: 60.25 % of the cargos; the
+# beneficiary may not bear less than 0.5 €/MWh of the eligible costs, and pays
+# the rest in full on top).
+ELIGIBLE_SHARE = "eligible_share"
+# On a discount: it is a grant paid after the bill, so the shares are charged
+# on the bill, its components undiscounted (ESP: the excise on the full cargos).
+GRANT = "grant"
+KNOWN_PARAMS = ("one_of", MIN_EUR_PER_MWH, ELIGIBLE_SHARE, GRANT)
 
 INF = math.inf
 # What a grid run is assumed to import a year at least, through a connection it
@@ -231,10 +239,12 @@ class Regime:
     components: dict = field(default_factory=dict)
     # Floors on what some components come to a year, at least min_eur_per_mwh
     # × the import (`min_eur_per_mwh` params): each {"name", "components",
-    # "min_eur_per_mwh", "surcharges"}, a discount's before a share's. The
-    # solve tops a component up to its floor (scripts/solve/national_fees.py,
-    # `add_floors`); `surcharges` are the shares charged on that top-up as well
-    # (ESP's excise on the cargos', which its own floor then counts).
+    # "min_eur_per_mwh", "floored_share", "surcharges"}, a discount's before a
+    # share's. The floor is on `floored_share` of what the components cost as
+    # charged (1, or for a discount with an eligible_share the eligible part it
+    # leaves). The solve tops a component up to its floor
+    # (scripts/solve/national_fees.py, `add_floors`); `surcharges` are the
+    # shares charged on that top-up as well, none where the discount is a grant.
     floors: list = field(default_factory=list)
 
     def add(self, component: str, capacity=0.0, energy=0.0, fixed=0.0, by_period=None,
@@ -866,9 +876,36 @@ def build_regimes(rows: pd.DataFrame, source: str) -> list[Regime]:
     # leaves of its components. A share charged on all of a discount's
     # components is charged on its top-up too; on some of them only, it is
     # unclear which part of the top-up it would be charged on, so refused.
+    def is_grant(row) -> bool:
+        flag = str(row.params.get(GRANT, "")).strip().lower()
+        if flag and flag not in ("true", "yes", "1", "false", "no", "0"):
+            raise ValueError(f"{source}: {row.component}'s {GRANT}={flag!r} must be true or false")
+        if flag in ("true", "yes", "1") and row.model_variable != MULTIPLIER:
+            raise ValueError(f"{source}: {row.component} has {GRANT}, which only a discount may have")
+        return flag in ("true", "yes", "1")
+
+    def floored_share(row) -> float:
+        """The part of what a discount leaves that its floor is on: of the
+        eligible share, what the discount leaves of it. ESP: (0.6025 − (1 −
+        0.487875)) / 0.487875, as the 85 % reduction comes off the eligible
+        60.25 % alone."""
+        eligible = row.params.get(ELIGIBLE_SHARE)
+        if eligible is None:
+            return 1.0
+        if row.model_variable != MULTIPLIER or MIN_EUR_PER_MWH not in row.params:
+            raise ValueError(f"{source}: {row.component} has an {ELIGIBLE_SHARE}, which only a discount "
+                             f"with a {MIN_EUR_PER_MWH} may have")
+        eligible = float(eligible)
+        if not (1.0 - row.value) - 1e-9 <= eligible <= 1.0:
+            raise ValueError(f"{source}: {row.component}'s {ELIGIBLE_SHARE} {eligible} must lie between what "
+                             f"it takes off ({1.0 - row.value:g}) and 1")
+        return (eligible - (1.0 - row.value)) / row.value if row.value else 0.0
+
     def floor_of(row) -> float | None:
         value = row.params.get(MIN_EUR_PER_MWH)
+        is_grant(row)
         if value is None:
+            floored_share(row)
             return None
         if row.model_variable not in (MULTIPLIER, PERCENT_OF) or row.component in of_price:
             raise ValueError(f"{source}: {row.component} has a {MIN_EUR_PER_MWH}, which only a discount or a "
@@ -887,10 +924,10 @@ def build_regimes(rows: pd.DataFrame, source: str) -> list[Regime]:
         return on_top
 
     for row in rows.itertuples():
-        if MIN_EUR_PER_MWH in row.params:
+        if MIN_EUR_PER_MWH in row.params or ELIGIBLE_SHARE in row.params or GRANT in row.params:
             floor_of(row)
     share_floors = [{"name": row.component, "components": [row.component], MIN_EUR_PER_MWH: floor_of(row),
-                     "surcharges": {}}
+                     "floored_share": 1.0, "surcharges": {}}
                     for row in other_shares.itertuples() if floor_of(row) is not None]
     for row in price_shares.itertuples():
         floor_of(row)
@@ -924,9 +961,19 @@ def build_regimes(rows: pd.DataFrame, source: str) -> list[Regime]:
     # Then the shares, each a percentage of its components as they stand now,
     # after the discount: the CTA is 5 % of the TURPE fees the plant actually
     # pays, so in the TURPE reduction's regime it is 5 % of the reduced fees.
-    def regime(name, h_lo, h_hi, e_lo, e_hi, band, segment, scale=None, offpeak=(0.0, INF), floors=()):
-        scale = scale or {}
+    def regime(name, h_lo, h_hi, e_lo, e_hi, band, segment, scale=None, offpeak=(0.0, INF), floors=(),
+               grant=False):
         piece = Regime(name, h_lo, h_hi, e_lo, e_hi, *offpeak, floors=[*floors, *share_floors])
+        _fill(piece, band, segment, scale or {})
+        # A grant is paid after the bill: the shares are charged on the bill,
+        # what the components come to before it (ESP: the excise on the full
+        # cargos), so they are worked out on an undiscounted copy.
+        bill = piece if not (grant and scale) else _fill(Regime(name, h_lo, h_hi, e_lo, e_hi), band, segment, {})
+        _add_shares(piece, bill)
+        return piece
+
+    def _fill(piece, band, segment, scale):
+        """The regime's €/yr rows, rates and shares of the price alone, scaled by the discount."""
         for row in fixed_rows.itertuples():
             piece.add(row.component, fixed=row.value * scale.get(row.component, 1.0))
         for component, parts in _component_terms(rates, band, segment, source).items():
@@ -948,14 +995,19 @@ def build_regimes(rows: pd.DataFrame, source: str) -> list[Regime]:
                 piece.add(row.component, price_share_by_period={row.period: share})
             else:
                 piece.add(row.component, price_share=share)
-        # Then the others. A share names no share but those of the price (see
+        return piece
+
+    def _add_shares(piece, bill):
+        """The other shares, on what `bill`'s components come to: the regime's
+        own, or before the discount where it is a grant."""
+        # A share names no share but those of the price (see
         # `billed`), so the order they are added in does not matter. A share of
         # rates by period is a rate by period, as a share of a rate is a rate;
         # a share of the price, or of a share of it, is a share of the price
         # (ESP's excise: 0.77 % of the price and of the losses on it).
         for row in other_shares.itertuples():
             names = _applies_to(row.applies_to)
-            of = [piece.components[name] for name in names if name != WHOLESALE]
+            of = [bill.components[name] for name in names if name != WHOLESALE]
             share = row.value / 100.0
             by_period, capacity_by_period, price_by_period = {}, {}, {}
             for parts in of:
@@ -1014,9 +1066,13 @@ def build_regimes(rows: pd.DataFrame, source: str) -> list[Regime]:
         offpeak_label = "" if offpeak == (0.0, INF) else "_" + _label("op", *offpeak)
         scale = {name: row.value for name in _applies_to(row.applies_to)}
         own_floor = floor_of(row)
+        grant = is_grant(row)
+        # A grant is paid after the bill, so no share is charged on what its
+        # floor withholds of it either.
         floors = [] if own_floor is None else [
             {"name": row.component, "components": _applies_to(row.applies_to), MIN_EUR_PER_MWH: own_floor,
-             "surcharges": surcharges(_applies_to(row.applies_to))}]
+             "floored_share": floored_share(row),
+             "surcharges": {} if grant else surcharges(_applies_to(row.applies_to))}]
         for band in bands:
             h_lo, h_hi = max(lo, band[0]), min(hi, band[1])
             if h_lo >= h_hi:
@@ -1027,7 +1083,8 @@ def build_regimes(rows: pd.DataFrame, source: str) -> list[Regime]:
                     continue
                 name = f"{row.component}_{_label('h', h_lo, h_hi)}" + (
                     "_" + _label("e", e_lo, window[1]) if many_segments or e_lo > 0 else "") + offpeak_label
-                discounted = regime(name, h_lo, h_hi, e_lo, window[1], band, segment, scale, offpeak, floors)
+                discounted = regime(name, h_lo, h_hi, e_lo, window[1], band, segment, scale, offpeak, floors,
+                                    grant)
                 position = base.get((h_lo, h_hi, e_lo, window[1]))
                 if offpeak == (0.0, INF) and position is not None and _no_dearer(discounted, regimes[position]):
                     replaced.add(position)
