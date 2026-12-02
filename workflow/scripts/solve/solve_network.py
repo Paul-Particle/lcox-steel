@@ -8,10 +8,19 @@ isolation). This file is the IO + orchestration shell driven by the
 import json
 import logging
 import os
+import sys
 import uuid
 from datetime import datetime
 from pathlib import Path
 from zoneinfo import ZoneInfo
+
+# Workaround for highspy-extras 1.16.0 on Windows: on CPUs with AVX-512 its OpenBLAS picks
+# kernels with which HiPO stops at its first iteration ("NaN detected"); the AVX2 (Haswell)
+# kernels solve correctly. OpenBLAS reads the variable when highspy is imported, which pypsa
+# does, so it is set before the imports below; a value already set wins. Remove once a
+# highspy-extras release fixes it.
+if sys.platform == "win32":
+    os.environ.setdefault("OPENBLAS_CORETYPE", "Haswell")
 
 # pandas 3.0 defaults to ArrowStringArray for strings; xarray (used by PyPSA
 # internally) doesn't support it. Set python-native strings before any import
@@ -161,6 +170,52 @@ def _tie_battery_inverter(n: pypsa.Network, snapshots) -> None:
     )
 
 
+def fail_if_highspy_rejects_solver_options(solver_options: dict) -> None:
+    """Stop if the installed highspy lacks an option; linopy ignores HiGHS's refusal and solves without it."""
+    import highspy
+
+    highs = highspy.Highs()
+    highs.setOptionValue("output_flag", False)
+    rejected_options = [name for name, value in solver_options.items()
+                        if highs.setOptionValue(name, value) != highspy.HighsStatus.kOk]
+    if rejected_options:
+        raise RuntimeError(f"highspy {highs.version()} rejects the solver options {rejected_options}; "
+                           f"install the HiGHS fork with the HiPO options, and on Windows the Microsoft Visual "
+                           f"C++ Redistributable, which HiPO needs (README, Setup)")
+
+
+def build_highs_solver_options(hipo_fork: dict) -> dict:
+    """HiGHS as installed, steered by environment variables, or HiPO with the fork's options if enabled."""
+    # Snakemake's --config passes nested values as strings, and "false" would read as on.
+    if not isinstance(hipo_fork["enabled"], bool):
+        raise TypeError(f"solving.hipo_fork.enabled is {hipo_fork['enabled']!r}, not true or false; "
+                        f"enable the fork with --configfile config/hipo_fork.yaml")
+    if hipo_fork["enabled"]:
+        solver_options = dict(hipo_fork["highs_options"])
+        fail_if_highspy_rejects_solver_options(solver_options)
+    else:
+        solver_options = {}
+        # HIGHS_SOLVER selects the algorithm: "ipm" (interior-point / barrier) converges
+        # in a small, degeneracy-insensitive iteration count and is far faster than the
+        # default simplex on the large degenerate grid+p95 LPs. We only read off the
+        # objective and capacities (no basis needed), so crossover to a vertex is skipped
+        # unless HIGHS_CROSSOVER=on. Unset => HiGHS default (simplex), best for easy LPs.
+        highs_solver = os.environ.get("HIGHS_SOLVER")
+        if highs_solver:
+            solver_options["solver"] = highs_solver
+            if highs_solver == "ipm":
+                solver_options["run_crossover"] = os.environ.get("HIGHS_CROSSOVER", "off")
+    # HiGHS parallelises across cores by default (not governed by OMP_NUM_THREADS).
+    # When running many independent solves in parallel (batch runs), pin each to a
+    # single thread via HIGHS_THREADS=1 so N solves use N cores instead of each
+    # grabbing all of them and thrashing. Unset => HiGHS default (all cores), which
+    # is best for a single interactive solve.
+    highs_threads = os.environ.get("HIGHS_THREADS")
+    if highs_threads:
+        solver_options["threads"] = int(highs_threads)
+    return solver_options
+
+
 def main() -> None:
     """Assemble rule inputs, build and solve the network, export it to netCDF.
 
@@ -292,25 +347,8 @@ def main() -> None:
         national_fees.add_consumption_charges(n, consumption_rates)
 
     log.info(f"optimising with HiGHS (snapshots={len(n.snapshots)})")
-    # HiGHS parallelises across cores by default (not governed by OMP_NUM_THREADS).
-    # When running many independent solves in parallel (batch runs), pin each to a
-    # single thread via HIGHS_THREADS=1 so N solves use N cores instead of each
-    # grabbing all of them and thrashing. Unset => HiGHS default (all cores), which
-    # is best for a single interactive solve.
-    solver_options = {}
-    highs_threads = os.environ.get("HIGHS_THREADS")
-    if highs_threads:
-        solver_options["threads"] = int(highs_threads)
-    # HIGHS_SOLVER selects the algorithm: "ipm" (interior-point / barrier) converges
-    # in a small, degeneracy-insensitive iteration count and is far faster than the
-    # default simplex on the large degenerate grid+p95 LPs. We only read off the
-    # objective and capacities (no basis needed), so crossover to a vertex is skipped
-    # unless HIGHS_CROSSOVER=on. Unset => HiGHS default (simplex), best for easy LPs.
-    highs_solver = os.environ.get("HIGHS_SOLVER")
-    if highs_solver:
-        solver_options["solver"] = highs_solver
-        if highs_solver == "ipm":
-            solver_options["run_crossover"] = os.environ.get("HIGHS_CROSSOVER", "off")
+    solver_options = build_highs_solver_options(snakemake.config["solving"]["hipo_fork"])
+
     def solve(n: pypsa.Network, extra) -> tuple[str, str]:
         return n.optimize(solver_name="highs", solver_options=solver_options, extra_functionality=extra)
 

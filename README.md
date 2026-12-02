@@ -189,7 +189,54 @@ Inside such a venv, run Snakemake and pytest through the venv's Python:
 belongs to the conda environment and would run outside the venv. With the
 single-checkout install, `snakemake` works as it is.
 
-### 3. External data files
+### 3. Optional: HiGHS with the HiPO options
+
+By default solves run the environment's HiGHS as released. Multi-year designs
+solve far faster with HiPO, HiGHS's interior-point solver, and options that the
+released HiGHS lacks (`solving.hipo_fork` in `config/config.yaml`, off by
+default; enable it by adding the overlay `--configfile config/hipo_fork.yaml`,
+after any other config file). They come from a HiGHS 1.16.0 fork,
+[Paul-Particle/highs-hipo](https://github.com/Paul-Particle/highs-hipo), pinned
+below to the commit whose options the config uses; its
+`hipo-tuning/README.md` says why they are needed and how they were tested.
+Install the fork's highspy over the environment's, together with the released
+extras package (OpenBLAS on Linux, Metis, AMD), in whichever environment Step 2
+installed the package into:
+
+```bash
+uv pip install --python .venv/bin/python highspy-extras==1.16.0 "highspy @ git+https://github.com/Paul-Particle/highs-hipo@10b33d9c876b1553d940e3014020ae344a8aef43"
+```
+
+Without a venv, use `pip install highspy-extras==1.16.0 "highspy @ git+https://github.com/Paul-Particle/highs-hipo@10b33d9c876b1553d940e3014020ae344a8aef43"`.
+The build compiles HiGHS (a few minutes; CMake comes with the build).
+
+On Windows, install the prebuilt wheel from the fork's release
+[v1.16.0-hipo.1](https://github.com/Paul-Particle/highs-hipo/releases/tag/v1.16.0-hipo.1)
+(same commit) instead, as compiling there needs the Microsoft C++ Build Tools.
+The line below is for Python 3.12; the release also has wheels for 3.11 and 3.13
+(change both `cp312` in the file name):
+
+```bash
+pip install highspy-extras==1.16.0 https://github.com/Paul-Particle/highs-hipo/releases/download/v1.16.0-hipo.1/highspy-1.16.0-cp312-cp312-win_amd64.whl
+```
+
+HiPO on Windows also needs the
+[Microsoft Visual C++ Redistributable](https://aka.ms/vs/17/release/vc_redist.x64.exe)
+(x64), which most Windows PCs already have; without it, HiGHS rejects `solver=hipo`
+and a solve with the overlay stops. On CPUs with AVX-512 (some Intel laptops of the 10th
+and 11th generation, Xeon workstations, AMD Ryzen 7000 and later), the OpenBLAS in
+`highspy-extras` 1.16.0 makes HiPO fail at its first iteration ("NaN detected"). The
+solve script avoids that by setting `OPENBLAS_CORETYPE=Haswell` on Windows; to use HiPO
+outside the model, set it yourself (`setx OPENBLAS_CORETYPE Haswell`, read by new
+terminals). The fork's `hipo-tuning/check_wheel_hipo.py` checks an installation.
+
+With
+`hipo_fork` enabled, a solve with a highspy that lacks the options stops at once
+and names them. Dispatch figures (curtailment, generation, storage throughput)
+can differ between solvers, as the model's dispatch is not unique; costs and
+capacities agree.
+
+### 4. External data files
 
 Geographic datasets must be downloaded manually and dropped in as ZIPs — the
 pipeline reads them directly via geopandas, no extraction step needed.
@@ -258,7 +305,7 @@ copy. To keep them elsewhere, such as on a larger disk, add
 `LCOX_STORE=/path/to/store` to the main checkout's `.env` (see 4.); an exported
 `LCOX_STORE` takes precedence.
 
-### 4. API keys
+### 5. API keys
 
 **ENTSO-E** — email transparency@entsoe.eu with "Restful API access" in the
 subject, then add the key to a gitignored `.env` in the repo root:
@@ -267,7 +314,7 @@ subject, then add the key to a gitignored `.env` in the repo root:
 ENTSOE_API_KEY=<your-key>
 ```
 
-### 5. ERA5 access (atlite cutouts)
+### 6. ERA5 access (atlite cutouts)
 
 Register at https://cds.climate.copernicus.eu and configure `~/.cdsapirc` per the
 [atlite CDS setup instructions](https://atlite.readthedocs.io/en/latest/installation.html).
