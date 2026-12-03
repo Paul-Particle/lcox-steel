@@ -67,6 +67,18 @@ solving:
       hipo_check_best_iterate: true
       ipm_iteration_limit: 500
       user_objective_scale: -10
+    # When HiPO stops short of an optimum ("Unknown", "Iteration limit"), the
+    # same LP once more with these options. On the 2025 batch ~5 % of the
+    # national-charges solves stalled so, a hair from the optimum (relative gap
+    # ~1e-5): FRA's regimes with a utilisation-hours floor, a few DEU and ESP.
+    # The fork's `ipm` is HiPO again, with its default options and crossover to
+    # a vertex, which finishes a near-optimum off (forced test on FRA: every
+    # regime "optimal", 10-25 s, costs as HiPO's within 0.002 %). Empty: no
+    # second try.
+    fallback_options:
+      solver: ipm
+      run_crossover: "on"
+      user_objective_scale: -10
 
 entsoe:
   # Per-(area, data_type) downloads are pulled on demand by the scenario tables;
