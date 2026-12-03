@@ -523,15 +523,23 @@ def add_regime_bounds(n: pypsa.Network, meter: Meter, regime: dict) -> None:
                                  f"{window}-hour window its utilisation hours are measured over")
             # Each full window's import sum, from the window's last hour on.
             windows = flow.rolling(snapshot=window).sum().isel(snapshot=slice(window - 1, None))
-            # P_W as its own variable, at least every window's average, and E ≥
-            # h_min · P_W once. Writing E ≥ h_min · window average per window
-            # instead puts all of E's hours into every one of the ~8737 rows: 77
-            # million nonzeros for a year, 11 GB, more than the VM has. This
-            # way each window row holds W + 1 terms. Same feasible set: P_W can
-            # always sit at the highest window average.
-            window_peak = model.add_variables(lower=0.0, name=f"{tag}_window_peak")
-            model.add_constraints((1.0 / window) * windows - window_peak <= 0, name=f"{tag}_window_peak")
-            model.add_constraints(energy - h_min * window_peak >= 0, name=f"{tag}_h_min")
+            # P_W as a running maximum m: at each window's last hour t, m_t is at
+            # least the window's average and at least m_{t-1}, so the last m is
+            # at least every window's average, and E ≥ h_min · m_last holds once.
+            # Same feasible set as E ≥ h_min · window average per window, as m
+            # can always track the highest average so far. That form put all of
+            # E's hours into each of the ~8737 rows (77 million nonzeros, 11 GB
+            # for a year); one P_W variable in every window row instead made a
+            # dense column, on which HiPO stalled short of optimal (~40% of
+            # FRA's national-charges runs). Here every row holds W + 1 or 2 terms.
+            ends = n.snapshots[window - 1:]
+            running = model.add_variables(lower=0.0, coords=[ends], name=f"{tag}_running_peak")
+            model.add_constraints((1.0 / window) * windows - running <= 0, name=f"{tag}_running_peak")
+            # From the second window on: the first has no m_{t-1}.
+            later = slice(1, None)
+            model.add_constraints(running.shift(snapshot=1).isel(snapshot=later) - running.isel(snapshot=later) <= 0,
+                                  name=f"{tag}_running_peak_rises")
+            model.add_constraints(energy - h_min * running.isel(snapshot=-1) >= 0, name=f"{tag}_h_min")
     if e_min > 0.0:
         model.add_constraints(energy >= e_min, name=f"{tag}_e_min")
     if e_max < math.inf:
