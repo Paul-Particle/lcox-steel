@@ -182,6 +182,17 @@ def fail_if_highspy_rejects_solver_options(solver_options: dict) -> None:
                            f"C++ Redistributable, which HiPO needs (README, Setup)")
 
 
+# Conditions HiPO ends on when it stops short of an optimum without proving anything.
+STALLED_CONDITIONS = ("unknown", "iteration_limit")
+
+
+def build_highs_fallback_options(configured_options: dict, threads: int) -> dict:
+    """The options for a second try after a stall, with the rule's threads; empty when none are set."""
+    if not configured_options:
+        return {}
+    return build_highs_solver_options(configured_options, threads)
+
+
 def build_highs_solver_options(configured_options: dict, threads: int) -> dict:
     """The config's HiGHS options and the rule's threads, checked against the installed highspy."""
     solver_options = {**configured_options, "threads": threads}
@@ -323,8 +334,20 @@ def main(snakemake: Snakemake) -> None:
     log.info(f"optimising with HiGHS (snapshots={len(n.snapshots)})")
     solver_options = build_highs_solver_options(snakemake.config["solving"]["options"], snakemake.threads)
 
+    fallback_options = build_highs_fallback_options(snakemake.config["solving"].get("fallback_options"),
+                                                    snakemake.threads)
+
     def solve(n: pypsa.Network, extra) -> tuple[str, str]:
-        return n.optimize(solver_name="highs", solver_options=solver_options, extra_functionality=extra)
+        status, condition = n.optimize(solver_name="highs", solver_options=solver_options,
+                                       extra_functionality=extra)
+        # HiPO can stall a hair from the optimum; the same LP once more with the
+        # fallback options before the run counts as failed. Infeasible stays as is.
+        if condition in STALLED_CONDITIONS and fallback_options:
+            log.warning(f"{run}: HiPO ended {condition!r}; solving again with {fallback_options}")
+            status, condition = n.optimize(solver_name="highs", solver_options=fallback_options,
+                                           extra_functionality=extra)
+            log.info(f"{run}: the fallback ended with status {status!r}, condition {condition!r}")
+        return status, condition
 
     n.meta["electricity_charges"] = charged_as
     if charged_as == "national":
