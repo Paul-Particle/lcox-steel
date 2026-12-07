@@ -149,6 +149,10 @@ geometry. One column, named by the tech.
 
 The P95 cell's hourly series. One column, named by the tech. A tech with no
 eligible cell in the area is skipped.
+The Arrow schema metadata key `bestsite_p95` records the cell (`lat`, `lon`,
+`x_idx`, `y_idx`), its mean CF, the weighted P95 of the cell means and a
+timestamp. The `plot_cf_map` diagnostic marks the same cell and writes the
+area's resource summary (`results/diag_plots/cf_map/…_cf_summary.csv`).
 
 ### d3 — `anchor-colo-n{N}`
 

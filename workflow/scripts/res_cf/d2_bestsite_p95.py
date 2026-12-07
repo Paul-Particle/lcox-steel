@@ -40,7 +40,10 @@ Notes
 Outputs
 -------
 resources/timeseries/{area}_{tech}_bestsite-p95_{start_date}_{end_date}.parquet
-    The tech's P95 cell CF series, one column named by the tech wildcard.
+    The tech's P95 cell CF series, one column named by the tech wildcard. The
+    Arrow schema metadata key `bestsite_p95` holds JSON with the tech, the cell
+    (lat, lon, x_idx, y_idx), its mean CF, the weighted P95 of the cell means
+    and a timestamp.
 """
 
 # NOTE: `from __future__ import annotations` (present in the reference script)
@@ -49,14 +52,17 @@ resources/timeseries/{area}_{tech}_bestsite-p95_{start_date}_{end_date}.parquet
 # The type hints below are valid on the pinned Python (3.12) without it.
 
 from pathlib import Path
+import json
 import numpy as np
 import pandas as pd
 import xarray as xr
 import atlite
 import geopandas as gpd
 import logging
+import pyarrow as pa
+import pyarrow.parquet as pq
 from common._logging import configure_logging
-from scripts.res_cf._helpers_res_cf import eligibility_weights, pick_p95_cell
+from scripts.res_cf._helpers_res_cf import eligibility_weights, pick_p95_cell, weighted_percentile
 log = logging.getLogger(__name__)
 
 
@@ -182,7 +188,18 @@ def main() -> None:
     series = extract_cell_timeseries(cf_year, y_idx, x_idx)
     log.info(f"{area} | {tech}: national_mean={national_mean:.3f} best_mean={series.mean():.3f}")
 
-    series.rename(tech_key).to_frame().to_parquet(snakemake.output[0], index=True)
+    cell_lon, cell_lat = get_cell_coords(cf_year, y_idx, x_idx)
+    bestsite_metadata = {
+        "tech": tech_key,
+        "cell": {"lat": cell_lat, "lon": cell_lon, "x_idx": x_idx, "y_idx": y_idx},
+        "cell_mean_cf": float(cell_mean[y_idx, x_idx]),
+        "weighted_p95_cf": weighted_percentile(cell_mean.ravel(), weights.ravel(), 0.95),
+        "run_timestamp_utc": pd.Timestamp.now("UTC").isoformat(),
+    }
+    table = pa.Table.from_pandas(series.rename(tech_key).to_frame(), preserve_index=True)
+    schema_metadata = dict(table.schema.metadata or {})
+    schema_metadata[b"bestsite_p95"] = json.dumps(bestsite_metadata).encode()
+    pq.write_table(table.replace_schema_metadata(schema_metadata), snakemake.output[0])
 
 
 if __name__ == "__main__":
