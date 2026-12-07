@@ -42,8 +42,8 @@ Outputs
 resources/timeseries/{area}_{tech}_bestsite-p95_{start_date}_{end_date}.parquet
     The tech's P95 cell CF series, one column named by the tech wildcard. The
     Arrow schema metadata key `bestsite_p95` holds JSON with the tech, the cell
-    (lat, lon, x_idx, y_idx), its mean CF, the weighted P95 of the cell means
-    and a timestamp.
+    (lat, lon, x_idx, y_idx), its mean CF and the weighted P95 of the cell
+    means.
 """
 
 # NOTE: `from __future__ import annotations` (present in the reference script)
@@ -54,7 +54,6 @@ resources/timeseries/{area}_{tech}_bestsite-p95_{start_date}_{end_date}.parquet
 from pathlib import Path
 import json
 import numpy as np
-import pandas as pd
 import logging
 import pyarrow as pa
 import pyarrow.parquet as pq
@@ -105,7 +104,6 @@ def main(snakemake: Snakemake) -> None:
         "cell": {"lat": cell_lat, "lon": cell_lon, "x_idx": x_idx, "y_idx": y_idx},
         "cell_mean_cf": float(cell_mean[y_idx, x_idx]),
         "weighted_p95_cf": weighted_percentile(cell_mean.ravel(), weights.ravel(), 0.95),
-        "run_timestamp_utc": pd.Timestamp.now("UTC").isoformat(),
     }
     table = pa.Table.from_pandas(series.rename(tech_key).to_frame(), preserve_index=True)
     schema_metadata = dict(table.schema.metadata or {})

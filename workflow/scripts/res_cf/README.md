@@ -150,9 +150,9 @@ geometry. One column, named by the tech.
 The P95 cell's hourly series. One column, named by the tech. A tech with no
 eligible cell in the area is skipped.
 The Arrow schema metadata key `bestsite_p95` records the cell (`lat`, `lon`,
-`x_idx`, `y_idx`), its mean CF, the weighted P95 of the cell means and a
-timestamp. The `plot_cf_map` diagnostic marks the same cell and writes the
-area's resource summary (`results/diag_plots/cf_map/…_cf_summary.csv`).
+`x_idx`, `y_idx`), its mean CF and the weighted P95 of the cell means. The
+`plot_cf_map` diagnostic marks the same cell and writes the area's resource
+summary (`results/diag_plots/cf_map/…_cf_summary.csv`).
 
 ### d3 — `anchor-colo-n{N}`
 
@@ -174,8 +174,7 @@ with no valid cell in range is left out.
 Columns are `{tech}@anchor` and `{tech}@c00`, `{tech}@c01`, … (best score first).
 The Arrow schema metadata carries `site_coords` (`{column: {lat, lon}}`),
 `demand_site` (the anchor column) and `anchor_colocation` (score, coincidence,
-correlation and distance per candidate, candidate counts, the settings used, and
-a timestamp).
+correlation and distance per candidate, candidate counts and the settings used).
 
 ## How the solve uses the series
 

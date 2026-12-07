@@ -50,9 +50,9 @@ consumed by solve_network (same as 03c's multi-n* outputs):
     to enter multi-site mode with the anchor cell as the plant/demand bus
     (the anchor cell IS the plant site, so no separate demand site is derived).
   - `anchor_colocation`: JSON with per-candidate diagnostics (score,
-    coincidence, correlation, dist_km), candidate counts, the run's config
-    and a timestamp — the traceability data that used to be repeated
-    row-wise as table columns.
+    coincidence, correlation, dist_km), candidate counts and the run's
+    config — the traceability data that used to be repeated row-wise as
+    table columns.
 """
 
 from pathlib import Path
@@ -310,7 +310,6 @@ def assemble_output(anchor_tech: str, anchor_series: pd.Series,
             "w_coincidence": w_coincidence,
             "w_correlation": w_correlation,
         },
-        "run_timestamp_utc": pd.Timestamp.now("UTC").isoformat(),
     }
     return df, site_coords, anchor_meta
 
