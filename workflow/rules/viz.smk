@@ -93,15 +93,21 @@ rule plot_cf_map:
     output:
         png="results/diag_plots/cf_map/{area}_{tech}_{start_date}_{end_date}_cf_map.png",
         html="results/diag_plots/cf_map/{area}_{tech}_{start_date}_{end_date}_cf_map.html",
+        summary="results/diag_plots/cf_map/{area}_{tech}_{start_date}_{end_date}_cf_summary.csv",
     wildcard_constraints:
         tech=r"solar|wind-onshore|wind-offshore",
     log:
         "logs/plot_cf_map/{area}_{tech}_{start_date}_{end_date}.log",
     params:
-        pv_panel=lookup(dpath="res_cf/pv_panel", within=config),
+        region=lookup(dpath="areas/{area}/region", within=config),
         wind_onshore_turbine=lookup(dpath="res_cf/wind_onshore_turbine", within=config),
         wind_offshore_turbine=lookup(dpath="res_cf/wind_offshore_turbine", within=config),
-        region=lookup(dpath="areas/{area}/region", within=config),
+        pv_panel=lookup(dpath="res_cf/pv_panel", within=config),
+        pv_orientation=lookup(dpath="res_cf/pv_orientation", within=config),
+        wind_cf=lookup(dpath="res_cf/wind_cf", within=config),
+        min_land_fraction=lookup(dpath="res_cf/min_land_fraction", within=config),
+        eligibility_source=lookup(dpath="res_cf/eligibility_source", within=config),
+        availability=lookup(dpath="res_cf/availability", within=config),
     script:
         "../scripts/viz/diagnostics/plot_cf_map.py"
 

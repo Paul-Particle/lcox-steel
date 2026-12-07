@@ -139,6 +139,24 @@ def get_cell_coords(cf_year: xr.DataArray, y_idx: int, x_idx: int) -> tuple[floa
     return x, y
 
 
+def build_bestsite_cell_weights(cutout_path: Path, geom, tech: str, min_land_fraction: float,
+                                eligibility_source: str, availability_settings: dict) -> np.ndarray:
+    """The (y, x) cell weights the P95 pick ranks on, for one tech's geometry.
+
+    Onshore drops sea-contaminated coastal cells by the land-sea cutoff (#41);
+    offshore keeps every cell it overlaps, whichever land source is configured.
+    Both are cos(lat) physical-area weighted (#37), inside eligibility_weights.
+    """
+    offshore = tech == "wind_offshore"
+    weights = eligibility_weights(
+        atlite.Cutout(path=str(cutout_path)), geom,
+        0.0 if offshore else min_land_fraction,
+        "indicatormatrix" if offshore else eligibility_source,
+        availability_settings,
+    )
+    return weights
+
+
 def main() -> None:
     configure_logging(snakemake)
     area = snakemake.wildcards.area
@@ -153,16 +171,10 @@ def main() -> None:
         snakemake.params.region, tech,
     )
 
-    # Land-sea eligibility (#41): onshore drops sea-contaminated coastal border
-    # cells; offshore keeps every cell it overlaps, weighted by the overlap,
-    # whichever land source is configured. Weights are also cos(lat)
-    # physical-area weighted (#37), folded into eligibility_weights.
-    offshore = tech == "wind_offshore"
-    min_land_fraction = 0.0 if offshore else snakemake.params.min_land_fraction
-    eligibility_source = "indicatormatrix" if offshore else snakemake.params.eligibility_source
-    weights = eligibility_weights(atlite.Cutout(path=str(cutout_path)), geom,
-                                  min_land_fraction, eligibility_source,
-                                  snakemake.params.availability)
+    weights = build_bestsite_cell_weights(
+        cutout_path, geom, tech, snakemake.params.min_land_fraction,
+        snakemake.params.eligibility_source, snakemake.params.availability,
+    )
 
     cell_mean = cf_year.mean("time").values
     y_idx, x_idx = pick_p95_cell(cell_mean, weights)

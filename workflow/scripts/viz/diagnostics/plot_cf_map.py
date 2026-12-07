@@ -1,7 +1,8 @@
 """Plot mean annual CF as a spatial heatmap for one cutout area and tech.
 
-Draws the region boundary as a white outline and marks the P95 best-site cell.
-Snakemake rule: plot_cf_map (in viz.smk).
+Draws the region boundary as a white outline and marks the P95 best-site cell,
+picked as bestsite_p95 picks it, and writes the area's resource summary beside
+the map. Snakemake rule: plot_cf_map (in viz.smk).
 """
 
 import logging
@@ -15,7 +16,13 @@ import plotly.graph_objects as go
 from shapely.geometry import MultiPolygon, Polygon
 
 from common._logging import configure_logging
-from scripts.res_cf._helpers_res_cf import geom_area_weights, mask_cells_inside, pick_p95_cell
+from scripts.res_cf._helpers_res_cf import mask_cells_inside, pick_p95_cell, weighted_percentile
+from scripts.res_cf.d2_bestsite_p95 import (
+    build_bestsite_cell_weights,
+    build_cf_year,
+    geometry_for_tech,
+    read_conversion_settings_from_rule_params,
+)
 from scripts.viz.style import (
     apply_header,
     blue_black,
@@ -29,6 +36,7 @@ log = logging.getLogger(__name__)
 
 _AREA = snakemake.wildcards.area
 _TECH = snakemake.wildcards.tech
+_TECH_SNAKE_CASE = _TECH.replace("-", "_")
 _START_DATE = snakemake.wildcards.start_date
 _END_DATE = snakemake.wildcards.end_date
 _CUTOUT_PATH = Path(snakemake.input.cutout)
@@ -36,10 +44,9 @@ _REGIONS_PATH = Path(snakemake.input.regions)
 _OFFSHORE_REGIONS_PATH = Path(snakemake.input.offshore_regions)
 _NATIONAL_MEAN_CF_PATH = Path(snakemake.input.area_average_cf)
 _REGION = snakemake.params.region
-_PV_PANEL = snakemake.params.pv_panel
-_WIND_TURBINE = snakemake.params.wind_onshore_turbine
-_WIND_OFFSHORE_TURBINE = snakemake.params.wind_offshore_turbine
-_OUT = Path(snakemake.output[0])
+_CONVERSION_SETTINGS = read_conversion_settings_from_rule_params(snakemake.params)
+_OUT = Path(snakemake.output.png)
+_SUMMARY_PATH = Path(snakemake.output.summary)
 
 
 def _find_best_cell(cell_mean, geom):
@@ -88,6 +95,31 @@ def _boundary_segments(geom) -> tuple[list[float], list[float]]:
     return xs, ys
 
 
+def write_resource_summary(cell_mean_values: np.ndarray, weights: np.ndarray, p95_cell_cf: float,
+                           p95_cell_lon: float, p95_cell_lat: float,
+                           p95_cell_x_idx: int, p95_cell_y_idx: int) -> None:
+    """One row: the area-weighted mean, P90 and P95 of the cell-mean CF, the best cell and the P95 cell."""
+    flat_cell_means = cell_mean_values.ravel()
+    flat_weights = weights.ravel()
+    resource_summary = pd.DataFrame([{
+        "area": _AREA,
+        "tech": _TECH,
+        "start_date": _START_DATE,
+        "end_date": _END_DATE,
+        "national_mean_cf": float(np.nansum(flat_cell_means * flat_weights) / np.nansum(flat_weights)),
+        "p90_cf": weighted_percentile(flat_cell_means, flat_weights, 0.90),
+        "p95_cf": weighted_percentile(flat_cell_means, flat_weights, 0.95),
+        "best_cell_cf": float(np.nanmax(np.where(flat_weights > 0, flat_cell_means, np.nan))),
+        "p95_cell_cf": p95_cell_cf,
+        "p95_cell_lon": p95_cell_lon,
+        "p95_cell_lat": p95_cell_lat,
+        "p95_cell_x_idx": p95_cell_x_idx,
+        "p95_cell_y_idx": p95_cell_y_idx,
+    }])
+    resource_summary.to_csv(_SUMMARY_PATH, index=False)
+    log.info(f"wrote {_SUMMARY_PATH}")
+
+
 def main() -> None:
     """Build the CF grid, locate the P95 cell, and render the heatmap to PNG + HTML."""
     _OUT.parent.mkdir(parents=True, exist_ok=True)
@@ -96,53 +128,32 @@ def main() -> None:
     cutout = atlite.Cutout(str(_CUTOUT_PATH))
 
     log.info(f"computing {_TECH} CF grid")
-    if _TECH == "solar":
-        cf_grid = cutout.pv(
-            panel=_PV_PANEL,
-            orientation="latitude_optimal",
-            capacity_factor_timeseries=True,
-        )
-    elif _TECH == "wind-onshore":
-        cf_grid = cutout.wind(
-            turbine=_WIND_TURBINE,
-            capacity_factor_timeseries=True,
-            smooth=True,
-            add_cutout_windspeed=True,
-        )
-    elif _TECH == "wind-offshore":
-        cf_grid = cutout.wind(
-            turbine=_WIND_OFFSHORE_TURBINE,
-            capacity_factor_timeseries=True,
-            smooth=True,
-            add_cutout_windspeed=True,
-        )
-    else:
-        raise ValueError(f"Unsupported tech: {_TECH!r}")
-
+    cf_grid = build_cf_year(_CUTOUT_PATH, _TECH_SNAKE_CASE, _CONVERSION_SETTINGS)
     cell_mean = cf_grid.mean("time")
 
     land_gdf = gpd.read_parquet(_REGIONS_PATH).to_crs(4326)
     land_geom = land_gdf.geometry.iloc[0]
-
-    if _TECH == "wind-offshore":
-        offshore_gdf = gpd.read_parquet(_OFFSHORE_REGIONS_PATH).to_crs(4326)
-        geom = offshore_gdf.geometry.iloc[0]
-    else:
-        geom = land_geom
+    geom = geometry_for_tech(_REGIONS_PATH, _OFFSHORE_REGIONS_PATH, _REGION, _TECH_SNAKE_CASE)
 
     if _TECH == "solar":
-        tech_detail = "latitude-optimal orientation"
+        tech_detail = f"{_CONVERSION_SETTINGS['pv_orientation'].replace('_', '-')} orientation"
     elif _TECH == "wind-onshore":
-        tech_detail = f"{_WIND_TURBINE} turbine"
+        tech_detail = f"{_CONVERSION_SETTINGS['wind_onshore_turbine']} turbine"
     elif _TECH == "wind-offshore":
-        tech_detail = f"{_WIND_OFFSHORE_TURBINE} turbine"
+        tech_detail = f"{_CONVERSION_SETTINGS['wind_offshore_turbine']} turbine"
     else:
         tech_detail = _TECH
 
-    y_idx, x_idx = pick_p95_cell(cell_mean, geom_area_weights(cutout, geom))
+    # The same weights and pick as bestsite_p95, so the star is the model's cell.
+    weights = build_bestsite_cell_weights(
+        _CUTOUT_PATH, geom, _TECH_SNAKE_CASE, snakemake.params.min_land_fraction,
+        snakemake.params.eligibility_source, snakemake.params.availability,
+    )
+    y_idx, x_idx = pick_p95_cell(cell_mean, weights)
     p95_lat = float(cutout.data.coords["y"].isel(y=y_idx))
     p95_lon = float(cutout.data.coords["x"].isel(x=x_idx))
     p95_cf  = float(cell_mean.isel(y=y_idx, x=x_idx))
+    write_resource_summary(cell_mean.values, weights, p95_cf, p95_lon, p95_lat, x_idx, y_idx)
     log.info(f"P95 cell: lat={p95_lat:.2f} lon={p95_lon:.2f} cf={p95_cf:.3f}")
     by_idx, bx_idx = _find_best_cell(cell_mean, geom)
     best_lat = float(cutout.data.coords["y"].isel(y=by_idx))
