@@ -150,9 +150,8 @@ rule bestsite_p95:
         pv_panel=lookup(dpath="res_cf/pv_panel", within=config),
         pv_orientation=lookup(dpath="res_cf/pv_orientation", within=config),
         wind_cf=lookup(dpath="res_cf/wind_cf", within=config),
-        spatial_matching_res_mix=lookup(
-            dpath="res_cf/spatial_matching_res_mix", within=config
-        ),
+        min_land_fraction=lookup(dpath="res_cf/min_land_fraction", within=config),
+        eligibility_source=lookup(dpath="res_cf/eligibility_source", within=config),
     script:
         "../scripts/res_cf/d2_bestsite_p95.py"
 
@@ -170,6 +169,13 @@ rule anchor_colo:
         "logs/anchor_colo/{area}_{tech}_{variant}_{start_date}_{end_date}.log",
     params:
         region=lookup(dpath="areas/{area}/region", within=config),
+        wind_onshore_turbine=lookup(dpath="res_cf/wind_onshore_turbine", within=config),
+        wind_offshore_turbine=lookup(dpath="res_cf/wind_offshore_turbine", within=config),
+        pv_panel=lookup(dpath="res_cf/pv_panel", within=config),
+        pv_orientation=lookup(dpath="res_cf/pv_orientation", within=config),
+        wind_cf=lookup(dpath="res_cf/wind_cf", within=config),
+        min_land_fraction=lookup(dpath="res_cf/min_land_fraction", within=config),
+        eligibility_source=lookup(dpath="res_cf/eligibility_source", within=config),
         anchor_colocation=lookup(dpath="res_cf/anchor_colocation", within=config),
     script:
         "../scripts/res_cf/d3_anchor_colo.py"

@@ -76,31 +76,42 @@ def extract_cell_timeseries(
     return s.clip(0, 1)
 
 
-def build_cf_year(cutout_path: Path, tech: str, res_cf_config: dict) -> xr.DataArray:
-    """Hourly CF of every cutout cell for one tech, with the `res_cf` config's turbines and panel."""
+def read_conversion_settings_from_rule_params(params) -> dict:
+    """The turbines, panel, orientation and wind-CF flags a rule passes as params."""
+    conversion_settings = {
+        "wind_onshore_turbine": params.wind_onshore_turbine,
+        "wind_offshore_turbine": params.wind_offshore_turbine,
+        "pv_panel": params.pv_panel,
+        "pv_orientation": params.pv_orientation,
+        "wind_cf": params.wind_cf,
+    }
+    return conversion_settings
+
+
+def build_cf_year(cutout_path: Path, tech: str, conversion_settings: dict) -> xr.DataArray:
+    """Hourly CF of every cutout cell for one tech, with the given turbines and panel."""
     co = atlite.Cutout(path=str(cutout_path))
-    wind_cf_config = res_cf_config.get("wind_cf", {})
-    wind_smooth = wind_cf_config.get("smooth", False)
-    wind_add_cutout_windspeed = wind_cf_config.get("add_cutout_windspeed", True)
+    wind_smooth = conversion_settings["wind_cf"]["smooth"]
+    wind_add_cutout_windspeed = conversion_settings["wind_cf"]["add_cutout_windspeed"]
 
     if tech == "wind_onshore":
         cf = co.wind(
-            turbine=res_cf_config["wind_onshore_turbine"],
+            turbine=conversion_settings["wind_onshore_turbine"],
             capacity_factor_timeseries=True,
             smooth=wind_smooth,
             add_cutout_windspeed=wind_add_cutout_windspeed,
         )
     elif tech == "wind_offshore":
         cf = co.wind(
-            turbine=res_cf_config["wind_offshore_turbine"],
+            turbine=conversion_settings["wind_offshore_turbine"],
             capacity_factor_timeseries=True,
             smooth=wind_smooth,
             add_cutout_windspeed=wind_add_cutout_windspeed,
         )
     elif tech == "solar":
         cf = co.pv(
-            panel=res_cf_config["pv_panel"],
-            orientation=res_cf_config["pv_orientation"],
+            panel=conversion_settings["pv_panel"],
+            orientation=conversion_settings["pv_orientation"],
             capacity_factor_timeseries=True,
         )
     else:
@@ -136,10 +147,10 @@ def main() -> None:
     area = snakemake.wildcards.area
     tech_key = snakemake.wildcards.tech
     tech = tech_key.replace("-", "_")
-    res_cf_config = snakemake.config["res_cf"]
+    conversion_settings = read_conversion_settings_from_rule_params(snakemake.params)
     cutout_path = Path(snakemake.input.cutout)
 
-    cf_year = build_cf_year(cutout_path, tech, res_cf_config)
+    cf_year = build_cf_year(cutout_path, tech, conversion_settings)
     geom = geometry_for_tech(
         Path(snakemake.input.regions), Path(snakemake.input.offshore_regions),
         snakemake.params.region, tech,
@@ -150,11 +161,8 @@ def main() -> None:
     # whichever land source is configured. Weights are also cos(lat)
     # physical-area weighted (#37), folded into eligibility_weights.
     offshore = tech == "wind_offshore"
-    min_land_fraction = 0.0 if offshore else float(res_cf_config.get("min_land_fraction", 0.0))
-    eligibility_source = (
-        "indicatormatrix" if offshore
-        else res_cf_config.get("eligibility_source", "indicatormatrix")
-    )
+    min_land_fraction = 0.0 if offshore else snakemake.params.min_land_fraction
+    eligibility_source = "indicatormatrix" if offshore else snakemake.params.eligibility_source
     weights = eligibility_weights(atlite.Cutout(path=str(cutout_path)), geom,
                                   min_land_fraction, eligibility_source)
 

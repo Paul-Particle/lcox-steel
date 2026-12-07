@@ -82,6 +82,7 @@ from scripts.res_cf.d2_bestsite_p95 import (
     extract_cell_timeseries,
     geometry_for_tech,
     get_cell_coords,
+    read_conversion_settings_from_rule_params,
 )
 
 configure_logging(snakemake)
@@ -176,7 +177,7 @@ def find_top_candidates(anchor_x: float, anchor_y: float, cf_year: xr.DataArray,
 
 def build_anchor_scenario(cutout_path: Path, regions_path: Path,
                            offshore_regions_path: Path, region: str,
-                           anchor_tech: str, res_cf_config: dict,
+                           anchor_tech: str, conversion_settings: dict,
                            max_radius_km: float, n_candidates: int,
                            threshold: float, w_coincidence: float,
                            w_correlation: float,
@@ -194,7 +195,7 @@ def build_anchor_scenario(cutout_path: Path, regions_path: Path,
     never thresholded (sited on sea by design).
     """
     anchor_geom = geometry_for_tech(regions_path, offshore_regions_path, region, anchor_tech)
-    anchor_cf_year = build_cf_year(cutout_path, anchor_tech, res_cf_config)
+    anchor_cf_year = build_cf_year(cutout_path, anchor_tech, conversion_settings)
 
     co = atlite.Cutout(path=str(cutout_path))
     # Offshore keeps every cell it overlaps, whichever land source is configured.
@@ -215,7 +216,7 @@ def build_anchor_scenario(cutout_path: Path, regions_path: Path,
     candidates_series = {}
 
     for tech in other_techs:
-        tech_cf_year = build_cf_year(cutout_path, tech, res_cf_config)
+        tech_cf_year = build_cf_year(cutout_path, tech, conversion_settings)
         tech_geom = geometry_for_tech(regions_path, offshore_regions_path, region, tech)
 
         tech_offshore = tech == "wind_offshore"
@@ -336,7 +337,7 @@ def main() -> None:
     anchor_tech = anchor_tech_key.replace("-", "_")  # 07's functions use snake_case
     if anchor_tech not in TECHS:
         raise ValueError(f"Unknown anchor tech: {anchor_tech_key!r}")
-    res_cf_config = snakemake.config["res_cf"]
+    conversion_settings = read_conversion_settings_from_rule_params(snakemake.params)
     anchor_config = snakemake.params.anchor_colocation
     # The variant wildcard (anchor-colo-n{N}) pins n_candidates per scenario, so
     # the filename always tells the truth.
@@ -350,11 +351,11 @@ def main() -> None:
     anchor_series, anchor_xy, candidates_meta, candidates_series = build_anchor_scenario(
         Path(snakemake.input.cutout),
         Path(snakemake.input.regions), Path(snakemake.input.offshore_regions),
-        snakemake.params.region, anchor_tech, res_cf_config,
+        snakemake.params.region, anchor_tech, conversion_settings,
         max_radius_km, n_candidates,
         coincidence_threshold, w_coincidence, w_correlation,
-        float(res_cf_config.get("min_land_fraction", 0.0)),
-        res_cf_config.get("eligibility_source", "indicatormatrix"),
+        snakemake.params.min_land_fraction,
+        snakemake.params.eligibility_source,
     )
 
     df, site_coords, anchor_meta = assemble_output(

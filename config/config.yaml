@@ -270,13 +270,6 @@ res_cf:
     crs: 6933
     res: 200
 
-  # Anchor co-location for best-site RES-mix profiles (d2_bestsite_p95).
-  # max_radius_km           search radius (km) for counterpart cells across techs
-  # quality_floor_fraction  keep candidates with CF >= this fraction of the best nearby cell
-  spatial_matching_res_mix:
-    max_radius_km: 100
-    quality_floor_fraction: 0.90
-
   #script 07b
   anchor_colocation:
     max_radius_km: 100
