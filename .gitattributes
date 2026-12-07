@@ -1,6 +1,5 @@
-# Force git to treat source/config files as text, even if they pick up stray
-# NUL bytes from the VM filesystem. This prevents git from misclassifying them
-# as binary blobs, which suppresses textual diffs and corrupts the object store.
+# Line endings: source and config files are text with LF endings on every
+# platform, so a Windows checkout writes the same bytes as a Mac or Linux one.
 
 # Snakemake workflow files
 Snakefile        text eol=lf

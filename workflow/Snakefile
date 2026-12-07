@@ -1,25 +1,6 @@
 configfile: "config/config.yaml"
 
 
-from pathlib import Path
-
-# VM workaround: strip NUL bytes that occasionally corrupt source files.
-# The VM filesystem can write trailing NUL padding on flush; this scrubs them
-# from Python scripts, Snakemake rules files, and the Snakefile itself so that
-# git always sees clean text objects.
-onstart:
-    _smk_root = Path(workflow.basedir)
-    _targets = list(_smk_root.glob("scripts/**/*.py")) + \
-               list(_smk_root.glob("rules/**/*.smk")) + \
-               [_smk_root / "Snakefile"]
-    for p in _targets:
-        if not p.exists():
-            continue
-        data = p.read_bytes()
-        if b'\x00' in data:
-            p.write_bytes(data.replace(b'\x00', b''))
-            print(f"VM workaround: Removed NUL bytes from {p.relative_to(_smk_root)}")
-
 import pandas as pd
 
 from common._paths import SHAPES_RAW
