@@ -55,114 +55,23 @@ from pathlib import Path
 import json
 import numpy as np
 import pandas as pd
-import xarray as xr
-import atlite
-import geopandas as gpd
 import logging
 import pyarrow as pa
 import pyarrow.parquet as pq
 from snakemake.script import Snakemake
 
 from common._logging import configure_logging
-from scripts.res_cf._helpers_res_cf import eligibility_weights, pick_p95_cell, weighted_percentile
+from scripts.res_cf._helpers_res_cf import (
+    build_bestsite_cell_weights,
+    build_cf_year,
+    extract_cell_timeseries,
+    geometry_for_tech,
+    get_cell_coords,
+    pick_p95_cell,
+    read_conversion_settings_from_rule_params,
+    weighted_percentile,
+)
 log = logging.getLogger(__name__)
-
-
-def extract_cell_timeseries(
-    cf_year: xr.DataArray,
-    y_idx: int,
-    x_idx: int,
-) -> pd.Series:
-    """Extract one grid cell's hourly CF series (clipped to [0, 1], 'time'-indexed)."""
-    s = cf_year.isel(y=y_idx, x=x_idx).to_pandas()
-    s.index = pd.to_datetime(s.index)
-    s.name = "cf"
-    return s.clip(0, 1)
-
-
-def read_conversion_settings_from_rule_params(params) -> dict:
-    """The turbines, panel, orientation and wind-CF flags a rule passes as params."""
-    conversion_settings = {
-        "wind_onshore_turbine": params.wind_onshore_turbine,
-        "wind_offshore_turbine": params.wind_offshore_turbine,
-        "pv_panel": params.pv_panel,
-        "pv_orientation": params.pv_orientation,
-        "wind_cf": params.wind_cf,
-    }
-    return conversion_settings
-
-
-def build_cf_year(cutout_path: Path, tech: str, conversion_settings: dict) -> xr.DataArray:
-    """Hourly CF of every cutout cell for one tech, with the given turbines and panel."""
-    co = atlite.Cutout(path=str(cutout_path))
-    wind_smooth = conversion_settings["wind_cf"]["smooth"]
-    wind_add_cutout_windspeed = conversion_settings["wind_cf"]["add_cutout_windspeed"]
-
-    if tech == "wind_onshore":
-        cf = co.wind(
-            turbine=conversion_settings["wind_onshore_turbine"],
-            capacity_factor_timeseries=True,
-            smooth=wind_smooth,
-            add_cutout_windspeed=wind_add_cutout_windspeed,
-        )
-    elif tech == "wind_offshore":
-        cf = co.wind(
-            turbine=conversion_settings["wind_offshore_turbine"],
-            capacity_factor_timeseries=True,
-            smooth=wind_smooth,
-            add_cutout_windspeed=wind_add_cutout_windspeed,
-        )
-    elif tech == "solar":
-        cf = co.pv(
-            panel=conversion_settings["pv_panel"],
-            orientation=conversion_settings["pv_orientation"],
-            capacity_factor_timeseries=True,
-        )
-    else:
-        raise ValueError(f"Unknown tech: {tech}")
-
-    if isinstance(cf, xr.Dataset):
-        cf = cf[list(cf.data_vars)[0]]
-
-    return cf
-
-
-def load_region_geometry(shapes_path: Path, region: str):
-    gdf = gpd.read_parquet(shapes_path)
-    row = gdf.loc[gdf["region"] == region]
-    if row.empty:
-        raise ValueError(f"{region} not found in {shapes_path}")
-    return row.geometry.iloc[0]
-
-
-def geometry_for_tech(regions_path: Path, offshore_regions_path: Path, region: str, tech: str):
-    shapes_path = offshore_regions_path if tech == "wind_offshore" else regions_path
-    geometry = load_region_geometry(shapes_path, region)
-    return geometry
-
-
-def get_cell_coords(cf_year: xr.DataArray, y_idx: int, x_idx: int) -> tuple[float, float]:
-    x = float(cf_year.x.values[x_idx])
-    y = float(cf_year.y.values[y_idx])
-    return x, y
-
-
-def build_bestsite_cell_weights(cutout_path: Path, geom, tech: str, min_land_fraction: float,
-                                eligibility_source: str, availability_settings: dict) -> np.ndarray:
-    """The (y, x) cell weights the P95 pick ranks on, for one tech's geometry.
-
-    Onshore drops sea-contaminated coastal cells by the land-sea cutoff (#41);
-    offshore keeps every cell it overlaps, whichever land source is configured.
-    Both are cos(lat) physical-area weighted (#37), inside eligibility_weights.
-    """
-    offshore = tech == "wind_offshore"
-    weights = eligibility_weights(
-        atlite.Cutout(path=str(cutout_path)), geom,
-        0.0 if offshore else min_land_fraction,
-        "indicatormatrix" if offshore else eligibility_source,
-        availability_settings,
-    )
-    return weights
 
 
 def main(snakemake: Snakemake) -> None:

@@ -17,12 +17,14 @@ from shapely.geometry import MultiPolygon, Polygon
 from snakemake.script import Snakemake
 
 from common._logging import configure_logging
-from scripts.res_cf._helpers_res_cf import mask_cells_inside, pick_p95_cell, weighted_percentile
-from scripts.res_cf.d2_bestsite_p95 import (
+from scripts.res_cf._helpers_res_cf import (
     build_bestsite_cell_weights,
     build_cf_year,
     geometry_for_tech,
+    mask_cells_inside,
+    pick_p95_cell,
     read_conversion_settings_from_rule_params,
+    weighted_percentile,
 )
 from scripts.viz.style import (
     apply_header,

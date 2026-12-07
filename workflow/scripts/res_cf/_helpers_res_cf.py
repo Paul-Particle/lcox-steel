@@ -1,7 +1,8 @@
 """Thematic helpers shared across res_cf scripts.
 
-Lives next to its consumers (d1_area_average, d2_bestsite_p95,
-d3_anchor_colo) rather than in a top-level common/ module.
+Lives next to its consumers (d1_area_average, d2_bestsite_p95, d3_anchor_colo
+and viz/diagnostics/plot_cf_map) rather than in a top-level common/ module, so
+no script imports another.
 The area-weighting helpers (cos_lat_weights, geom_area_weights, pick_p95_cell) and
 the land-sea eligibility helpers below are used by the active Snakemake pipeline
 (03/07/07b); the haversine helper is also used by standalone analysis scripts.
@@ -9,8 +10,11 @@ the land-sea eligibility helpers below are used by the active Snakemake pipeline
 
 from pathlib import Path
 
+import atlite
 import geopandas as gpd
 import numpy as np
+import pandas as pd
+import xarray as xr
 
 from common._paths import REPO_ROOT
 
@@ -336,3 +340,104 @@ def haversine_distance_km(
     c = 2.0 * np.arcsin(np.sqrt(a))
 
     return earth_radius_km * c
+
+
+# ── CF grids, geometries and the best-site cell ─────────────────────────────
+# Shared by d2_bestsite_p95, d3_anchor_colo and viz/diagnostics/plot_cf_map, so
+# the map's P95 cell and the anchor cell are the cell the best-site stage picks.
+
+def extract_cell_timeseries(
+    cf_year: xr.DataArray,
+    y_idx: int,
+    x_idx: int,
+) -> pd.Series:
+    """Extract one grid cell's hourly CF series (clipped to [0, 1], 'time'-indexed)."""
+    s = cf_year.isel(y=y_idx, x=x_idx).to_pandas()
+    s.index = pd.to_datetime(s.index)
+    s.name = "cf"
+    return s.clip(0, 1)
+
+
+def read_conversion_settings_from_rule_params(params) -> dict:
+    """The turbines, panel, orientation and wind-CF flags a rule passes as params."""
+    conversion_settings = {
+        "wind_onshore_turbine": params.wind_onshore_turbine,
+        "wind_offshore_turbine": params.wind_offshore_turbine,
+        "pv_panel": params.pv_panel,
+        "pv_orientation": params.pv_orientation,
+        "wind_cf": params.wind_cf,
+    }
+    return conversion_settings
+
+
+def build_cf_year(cutout_path: Path, tech: str, conversion_settings: dict) -> xr.DataArray:
+    """Hourly CF of every cutout cell for one tech, with the given turbines and panel."""
+    co = atlite.Cutout(path=str(cutout_path))
+    wind_smooth = conversion_settings["wind_cf"]["smooth"]
+    wind_add_cutout_windspeed = conversion_settings["wind_cf"]["add_cutout_windspeed"]
+
+    if tech == "wind_onshore":
+        cf = co.wind(
+            turbine=conversion_settings["wind_onshore_turbine"],
+            capacity_factor_timeseries=True,
+            smooth=wind_smooth,
+            add_cutout_windspeed=wind_add_cutout_windspeed,
+        )
+    elif tech == "wind_offshore":
+        cf = co.wind(
+            turbine=conversion_settings["wind_offshore_turbine"],
+            capacity_factor_timeseries=True,
+            smooth=wind_smooth,
+            add_cutout_windspeed=wind_add_cutout_windspeed,
+        )
+    elif tech == "solar":
+        cf = co.pv(
+            panel=conversion_settings["pv_panel"],
+            orientation=conversion_settings["pv_orientation"],
+            capacity_factor_timeseries=True,
+        )
+    else:
+        raise ValueError(f"Unknown tech: {tech}")
+
+    if isinstance(cf, xr.Dataset):
+        cf = cf[list(cf.data_vars)[0]]
+
+    return cf
+
+
+def load_region_geometry(shapes_path: Path, region: str):
+    gdf = gpd.read_parquet(shapes_path)
+    row = gdf.loc[gdf["region"] == region]
+    if row.empty:
+        raise ValueError(f"{region} not found in {shapes_path}")
+    return row.geometry.iloc[0]
+
+
+def geometry_for_tech(regions_path: Path, offshore_regions_path: Path, region: str, tech: str):
+    shapes_path = offshore_regions_path if tech == "wind_offshore" else regions_path
+    geometry = load_region_geometry(shapes_path, region)
+    return geometry
+
+
+def get_cell_coords(cf_year: xr.DataArray, y_idx: int, x_idx: int) -> tuple[float, float]:
+    x = float(cf_year.x.values[x_idx])
+    y = float(cf_year.y.values[y_idx])
+    return x, y
+
+
+def build_bestsite_cell_weights(cutout_path: Path, geom, tech: str, min_land_fraction: float,
+                                eligibility_source: str, availability_settings: dict) -> np.ndarray:
+    """The (y, x) cell weights the P95 pick ranks on, for one tech's geometry.
+
+    Onshore drops sea-contaminated coastal cells by the land-sea cutoff (#41);
+    offshore keeps every cell it overlaps, whichever land source is configured.
+    Both are cos(lat) physical-area weighted (#37), inside eligibility_weights.
+    """
+    offshore = tech == "wind_offshore"
+    weights = eligibility_weights(
+        atlite.Cutout(path=str(cutout_path)), geom,
+        0.0 if offshore else min_land_fraction,
+        "indicatormatrix" if offshore else eligibility_source,
+        availability_settings,
+    )
+    return weights

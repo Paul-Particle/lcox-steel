@@ -18,7 +18,7 @@ and was retired in favour of this anchor-based scenario type.)
 
 Method
 ------
-- Anchor cell: fixed P95 cell for the anchor tech (reused from 07)
+- Anchor cell: fixed P95 cell for the anchor tech, picked as d2_bestsite_p95 picks it
 - Candidate cells (other 2 techs): cells within max_radius_km of the anchor
   (checked first, cheaply) that are also valid (inside geometry, real CF
   data). Scored pairwise (anchor vs candidate) by:
@@ -69,17 +69,15 @@ from snakemake.script import Snakemake
 
 from common._logging import configure_logging
 from scripts.res_cf._helpers_res_cf import (
+    build_cf_year,
     eligibility_mask_2d,
     eligibility_weights,
-    haversine_distance_km,
-    mask_cells_inside,
-    pick_p95_cell,
-)
-from scripts.res_cf.d2_bestsite_p95 import (
-    build_cf_year,
     extract_cell_timeseries,
     geometry_for_tech,
     get_cell_coords,
+    haversine_distance_km,
+    mask_cells_inside,
+    pick_p95_cell,
     read_conversion_settings_from_rule_params,
 )
 
@@ -335,7 +333,7 @@ def main(snakemake: Snakemake) -> None:
     configure_logging(snakemake)
     area = snakemake.wildcards.area
     anchor_tech_key = snakemake.wildcards.tech
-    anchor_tech = anchor_tech_key.replace("-", "_")  # 07's functions use snake_case
+    anchor_tech = anchor_tech_key.replace("-", "_")  # the CF helpers use snake_case
     if anchor_tech not in TECHS:
         raise ValueError(f"Unknown anchor tech: {anchor_tech_key!r}")
     conversion_settings = read_conversion_settings_from_rule_params(snakemake.params)
