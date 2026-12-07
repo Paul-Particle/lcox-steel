@@ -155,9 +155,12 @@ a Chrome already in `/Applications` works as well. HTML outputs need nothing.
 The code under `workflow/` is an installable package (`pyproject.toml`), with
 two top-level packages: `common` and `scripts`. Every module imports the others
 through them (`from common._paths import DATA`,
-`from scripts.grid._helpers_grid import iso`), in Snakemake scripts, tests and
-standalone runs alike. The dependencies are the conda environment's, so the
-package itself is installed with `--no-deps`.
+`from scripts.grid._helpers_grid import iso`), in Snakemake scripts and tests
+alike, never by a sibling module's bare name or through a `sys.path` insert.
+Nothing puts `workflow/` on `sys.path`, so a checkout that is not installed
+fails everywhere with `ModuleNotFoundError: No module named 'common'`. The
+dependencies are the conda environment's, so the package itself is installed
+with `--no-deps`.
 
 An editable install points at one checkout. **With a single checkout**, install
 it straight into the environment:
@@ -181,7 +184,8 @@ source .venv/bin/activate     # in each new shell, after conda activate
 Inside such a venv, run Snakemake and pytest through the venv's Python:
 `python -m snakemake …` and `python -m pytest`. The bare `snakemake` command
 belongs to the conda environment and would run outside the venv. With the
-single-checkout install, `snakemake` works as it is.
+single-checkout install, `snakemake` works as it is. To see which checkout an
+environment imports, run `python -c "import common; print(common.__file__)"`.
 
 ### 3. External data files
 
@@ -1213,6 +1217,5 @@ unchanged — per-rule files still land under `logs/{rule}/`.
 
 ## Conventions & roadmap
 
-Project conventions (logging style, Snakefile/`.smk` rules, the two script
-patterns) live in `CLAUDE.md`. Planned work and known issues are tracked in the
-GitHub issues.
+The Snakefile/`.smk` style rules live in `CLAUDE.md`. Planned work and known
+issues are tracked in the GitHub issues.
