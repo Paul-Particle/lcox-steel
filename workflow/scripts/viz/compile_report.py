@@ -1692,6 +1692,20 @@ def main(snakemake: Snakemake) -> None:
     }
     n = pypsa.Network()
     n.import_from_netcdf(Path(snakemake.input.network))
+    # And how the solve was set up: the merged config, the machine's overlay
+    # included, the options HiGHS was given and the highspy that took them, as
+    # the solve recorded them in the network.
+    if "config" in n.meta:
+        solve_settings = {
+            "highspy_version": n.meta["highspy_version"],
+            "solver_options": n.meta["solver_options"],
+            "config": n.meta["config"],
+        }
+        config_used_text = ("# The settings this run was solved with, as the solve recorded them.\n"
+                            + yaml.safe_dump(solve_settings, sort_keys=False))
+    else:
+        config_used_text = "# Solved before solves recorded their settings.\n"
+    Path(snakemake.output.config_used).write_text(config_used_text)
     read_mix = lambda path: pd.read_parquet(path) if path is not None else None
     # As the solve: only a run with a destination elsewhere has freight legs.
     transport_legs = (

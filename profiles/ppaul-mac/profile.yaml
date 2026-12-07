@@ -1,0 +1,6 @@
+# An Apple-silicon Mac: two solves at a time, two threads each.
+# Select it with `export SNAKEMAKE_PROFILE=profiles/ppaul-mac`.
+configfile: overlay.yaml
+cores: 4
+set-threads:
+  - solve_network=2

@@ -15,10 +15,16 @@ logging:
 # (config/.template.yaml and config/.template.csv) needs no CDS download, as it
 # sits on the shipped DEMO cutout, and doubles as the after-a-fresh-clone smoke
 # test:
-#   snakemake --configfile config/demo.yaml
-inputs:
-  assumptions: config/generated/assumptions.yaml
-  scenarios: config/generated/scenarios.csv
+#   snakemake --config assumptions=config/.template.yaml scenarios=config/.template.csv
+assumptions: config/generated/assumptions.yaml
+scenarios: config/generated/scenarios.csv
+
+# HiGHS's options for every solve, beside the threads the solve rule is given.
+# Empty: HiGHS as released, with its defaults. A machine's own options, HiPO's
+# included, go in its profile's overlay (profiles/<machine>/overlay.yaml); a
+# solve stops if the installed highspy rejects any of them.
+solving:
+  options: {}
 
 entsoe:
   # Per-(area, data_type) downloads are pulled on demand by the scenario tables;

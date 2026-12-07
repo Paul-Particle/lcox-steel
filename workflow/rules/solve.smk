@@ -7,8 +7,8 @@ rule solve_network:
     input:
         # The run's rows are read back from here by the script: they say which
         # input series is the origin's, which the destination's, and the route.
-        scenario_table=lookup(dpath="inputs/scenarios", within=config),
-        assumptions_base=lookup(dpath="inputs/assumptions", within=config),
+        scenario_table=lookup(dpath="scenarios", within=config),
+        assumptions_base=lookup(dpath="assumptions", within=config),
         assumptions_overlay=optional("config/overlays/{scenario}.yaml"),
         # The plant sits at the origin's own representative point, so multi-site
         # runs need no hand-placed demand site. The origin is where the run's
@@ -32,5 +32,10 @@ rule solve_network:
         network="results/{scenario}/.runs/{scenario}_{run}/outputs/{scenario}_{run}.nc",
     log:
         "logs/solve_network/{scenario}/{run}.log",
+    # HiGHS's threads; a machine's profile sets its own with `set-threads`.
+    threads: 4
+    resources:
+        # Peak seen ~5 GB with HiPO (see the memory note in res_cf.smk).
+        mem_mb=5000,
     script:
         "../scripts/solve/solve_network.py"

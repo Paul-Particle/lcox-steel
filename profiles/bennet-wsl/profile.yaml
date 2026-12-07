@@ -1,0 +1,12 @@
+# Windows with the model in WSL2, whose VM has 12 GB (`memory=` in .wslconfig).
+# Select it with `export SNAKEMAKE_PROFILE=profiles/bennet-wsl`.
+configfile: overlay.yaml
+cores: 4
+# Memory the scheduler shares out between running jobs (MB), well under the VM's
+# 12 GB so VS Code and Claude still fit. The heavy rules state their need with
+# `resources: mem_mb=`; without this budget, 4 cores meant 4 big jobs at once,
+# which filled the VM and froze WSL.
+resources:
+  - mem_mb=8000
+default-resources:
+  - mem_mb=1000

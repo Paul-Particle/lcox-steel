@@ -107,14 +107,13 @@ lcox-steel/
 │       └── _paths.py               # repo-relative path roots
 ├── config/
 │   ├── config.yaml                 # pipeline knobs, the inputs to run, area registry
-│   ├── demo.yaml                   # runs the template instead: `--configfile config/demo.yaml`
 │   ├── .template.yaml              # complete assumptions: the demo's base, and the generator's
 │   ├── .template.csv               # the demo's scenario table
 │   ├── overlays/{scenario}.yaml    # optional per-scenario overlay (presence = on); generated ones gitignored
 │   └── generated/                  # base assumptions + scenario table from the workbook (gitignored)
 ├── profiles/
-│   ├── default/config.yaml         # local-run defaults (keep-going, quiet, per-rule logs)
-│   └── slurm/config.yaml.template  # HPC executor placeholder — copy & fill in
+│   ├── default/profile.yaml        # what every machine shares (keep-going, quiet, rerun triggers)
+│   └── {machine}/                  # one machine's profile.yaml and its overlay.yaml (solver options)
 ├── data/                           # raw / external / expensive (not produced here)
 │   ├── entsoe_cache/               # ENTSO-E monthly raw cache (+ committed bidding-zone CSV)
 │   ├── nem_cache/                  # NEMOSIS cache (+ committed AEMO registration list)
@@ -164,6 +163,18 @@ uv run python -c "import highspy; print(highspy.Highs().setOptionValue('hipo_cor
 
 prints `HighsStatus.kOk` with the fork and `HighsStatus.kError` with stock
 highspy.
+
+On Windows, HiPO needs the
+[Microsoft Visual C++ Redistributable](https://aka.ms/vs/17/release/vc_redist.x64.exe)
+(x64), which most Windows PCs already have; without it, HiGHS rejects
+`solver=hipo`. On CPUs with AVX-512 (some Intel laptops of the 10th and 11th
+generation, Xeon workstations, AMD Ryzen 7000 and later), the OpenBLAS in
+`highspy-extras` makes HiPO fail at its first iteration ("NaN detected"). The
+solve script avoids that by setting `OPENBLAS_CORETYPE=Haswell` on Windows; to
+use HiPO outside the model, set it yourself (`setx OPENBLAS_CORETYPE Haswell`,
+read by new terminals). Windows' Smart App Control can block parts of the
+environment (DLL load failed: "An Application Control policy has blocked this
+file"); in that case run the model in WSL2, following the Linux steps.
 
 Static plot export (`write_image`, kaleido v1) needs a Chrome binary. Without one
 every PNG/SVG output fails with "Kaleido requires Google Chrome to be installed";
@@ -298,7 +309,7 @@ Register at https://cds.climate.copernicus.eu and configure `~/.cdsapirc` per th
 
 ### Quick start — the demo (no credentials, no downloads)
 
-`config/demo.yaml` runs the hand-kept template instead, a small self-contained
+The demo runs the hand-kept template instead of the workbook's scenarios, a small self-contained
 **demo** that runs after a fresh clone with **no CDS download, no
 EEZ/Natural-Earth zips, and no API keys**. It ships a pre-sliced Victoria
 (Australia) cutout at 0.5° for its own `DEMO` area, plus that area's geometry
@@ -309,7 +320,7 @@ Spain-like market, and `moe-eaf` once more shipping its steel there, so their
 destination figures are illustrative only:
 
 ```bash
-snakemake --configfile config/demo.yaml --profile profiles/default --cores 4
+snakemake --config assumptions=config/.template.yaml scenarios=config/.template.csv --cores 4
 ```
 
 Outputs land at `results/{scenario}/report_{scenario}.csv`, in a few minutes on a
@@ -323,15 +334,16 @@ them first; without `config/generated/`, Snakemake stops on the missing file:
 ```bash
 python -m common.generate_inputs                          # writes config/generated/
 snakemake -n                                              # preview the full DAG
-snakemake --profile profiles/default --cores 4            # build every scenario
-snakemake --profile profiles/default --cores 4 --verbose  # loud
+snakemake --cores 4                                       # build every scenario
+snakemake --cores 4 --verbose                             # loud
 ```
 
 Building them needs the external data and credentials described under
 [Setup](#setup) — ERA5 cutouts via CDS, the EEZ/NE zips, and ENTSO-E, NEM or ONS
 access for grid-connected scenarios and for any scenario that builds an `-export`
 route, whose furnace stands in the destination market and prices its power there.
-Drop `--profile profiles/default` for the bare invocation.
+With a machine profile selected (see [Machine profiles and solver
+settings](#machine-profiles-and-solver-settings)), `--cores` comes from it.
 
 ### Targeting one output
 
@@ -346,7 +358,7 @@ snakemake resources/timeseries/VIC1_grid_emissions_20250101_20251231.parquet --c
 snakemake resources/timeseries/DEU_wind-onshore_area-average_20250101_20251231.parquet --cores 4
 
 # solve — one run, results/{scenario}/.runs/{scenario}_{run}/outputs/{scenario}_{run}.nc:
-snakemake results/demo-moe-eaf/.runs/demo-moe-eaf_DEMO/outputs/demo-moe-eaf_DEMO.nc --configfile config/demo.yaml --cores 4
+snakemake results/demo-moe-eaf/.runs/demo-moe-eaf_DEMO/outputs/demo-moe-eaf_DEMO.nc --config assumptions=config/.template.yaml scenarios=config/.template.csv --cores 4
 ```
 
 The grid rule reads a per-month raw cache — `data/entsoe_cache/` for ENTSO-E,
@@ -413,14 +425,14 @@ scenario keeps the whole country.
 
 ## Inputs
 
-`inputs` in `config/config.yaml` names the base assumptions and the scenario table
+`assumptions` and `scenarios` in `config/config.yaml` name the base assumptions and the scenario table
 `snakemake` runs; a scenario's overlay, if it has one, is
 `config/overlays/{scenario}.yaml`. There are two sets of them:
 
 | | base assumptions | scenario table | kept by |
 |---|---|---|---|
 | default | `config/generated/assumptions.yaml` | `config/generated/scenarios.csv` | `python -m common.generate_inputs`; gitignored |
-| `--configfile config/demo.yaml` | `config/.template.yaml` | `config/.template.csv` | hand |
+| `--config assumptions=config/.template.yaml scenarios=config/.template.csv` | `config/.template.yaml` | `config/.template.csv` | hand |
 
 The overlays of both live side by side in `config/overlays/`. The generator's
 start with a `# GENERATED` line, and it only ever writes over or removes those;
@@ -509,8 +521,7 @@ supply (`islanded_res`, `res_grid`, `grid`), each renewable at both site
 variants, a mix around an onshore and an offshore anchor, a grid-only scenario
 run once per zone, and one row with an override of each form, and their
 overlays carry the regional values the generator picks. `DEMO`'s grid is the
-same made-up market as `ES_SYN`'s. So `snakemake --configfile config/demo.yaml`
-checks, in minutes and with no download or key, that every kind of scenario the
+same made-up market as `ES_SYN`'s. So the demo checks, in minutes and with no download or key, that every kind of scenario the
 generator builds from the workbook solves and reports. `DEMO`'s offshore anchor
 lies more than `max_radius_km` (100 km) from any land cell, so that mix finds no
 partners and runs on its anchor alone.
@@ -536,12 +547,42 @@ runs and says which one was picked. A scenario with one run has one entry, so
 
 | File | Holds |
 |------|-------|
-| `config/config.yaml` | Pipeline knobs: `logging`, `inputs` (the base assumptions and scenario table to run), `entsoe` (data types), `nem` (`eur_per_aud` FX), `report` (`best_run_by`), `res_cf` (turbines, CF flags, cutout settings), `areas` (the area registry). |
-| `config/demo.yaml` | Runs the template instead: `snakemake --configfile config/demo.yaml`. |
+| `config/config.yaml` | Pipeline knobs: `logging`, `assumptions` and `scenarios` (the base assumptions and scenario table to run), `solving` (HiGHS's options, empty: HiGHS as released), `entsoe` (data types), `nem` (`eur_per_aud` FX), `report` (`best_run_by`), `res_cf` (turbines, CF flags, cutout settings), `areas` (the area registry). |
+| `profiles/{machine}/overlay.yaml` | One machine's config overlay, merged over `config/config.yaml` when its profile is selected: its solver options (see [Machine profiles and solver settings](#machine-profiles-and-solver-settings)). |
 | `config/.template.yaml` | A complete assumptions file, every key the model reads: the demo runs on it as it stands, and `python -m common.generate_inputs [WORKBOOK]` writes `config/generated/assumptions.yaml` from it, replacing each value the input workbook, `data/assumptions/Assumptions_yaml_inputs.xlsx`, holds with the workbook's (in EUR) and each value `_workbook_translation.py` sets for every workbook scenario with that; the rest are backstop values, copied over as they stand. |
 | `config/generated/assumptions.yaml` | Generated from the input workbook and `config/.template.yaml`; edit those instead. Base techno-economics: CAPEX/OPEX, financing periods, the WACC (`finance.origin_wacc` for everything up to the iron, `finance.destination_wacc` for an export route's EAF, steel store and the furnace's grid connection), electrolyser efficiency, plant sizing, the steel process steps (`h2-dri`, `ng-dri`, `eaf`, `moe`, `ewin`, `briquetting`, `iron_store`), natural-gas price/CO2 (`natural_gas`), grid connection charges, and what freight costs (`transport`), with the legs from each origin country to each destination in `transport.distance_km` — a run looks up its own, a market zone shipping as its country, and a pair not listed stops the run. Also the emission factors the report levelises (`emissions`) — accounting only, never priced into a solve. Numbers only — the route is chosen by the scenario table, never here. Loaded by `solve_network` as an **input file**, not a global `configfile:`. Tech keys (`res.wind-onshore`, `res.solar`, …) match the scenario table's `tech`. |
 | `config/overlays/{scenario}.yaml` | *Optional* per-scenario overlay, deep-merged onto the base so it carries only the keys it moves. **File presence is the toggle**: the `optional()` shim resolves it at job-evaluation time, and a scenario without one runs on the base as it stands. It never selects a route. The generator writes and removes its own (marked `# GENERATED`); the rest are kept by hand. |
 | `config/generated/scenarios.csv`, `config/.template.csv` | The scenario tables: one row per input series of a run. Columns: `scenario, run, route, tech, variant, area, start_date, end_date`. A run's rows name the origin's series first; its first area is its origin and its second its destination, and a third is an error. Route and dates are the same on every row of a run. `#` lines are comments. |
+
+### Machine profiles and solver settings
+
+Snakemake reads two profiles on every run. `profiles/default/profile.yaml`
+is the workflow's own and holds only what every machine shares. The other is
+the machine's, a folder under `profiles/`, selected once per shell (or in the
+shell's startup file):
+
+```bash
+export SNAKEMAKE_PROFILE=profiles/ppaul-mac
+```
+
+A machine's `profile.yaml` sets its cores, its memory budget and the threads
+each solve gets (`set-threads`), and loads the `overlay.yaml` beside it, a
+config overlay merged over `config/config.yaml`. That overlay holds the
+machine's solver options under `solving.options`, which is empty in
+`config/config.yaml`: without a machine profile, solves run HiGHS as released,
+with its defaults. Each machine keeps the options its own runs need, HiPO's
+included, and a profile folder may carry a `README.md` on why. Overlays exist
+only there; a `--configfile` on the command line would replace the profile's.
+Keys of the default profile win over the machine's, so the two set different
+keys. A new machine is a copy of an existing folder.
+
+The `hipo_*` options exist only in the HiGHS fork (Setup 1); a solve stops at
+once, naming them, if the installed highspy rejects any option. Dispatch
+figures (curtailment, generation, storage throughput) can differ between
+solvers and options, as the model's dispatch is not unique; costs and
+capacities agree. Each run records what solved it: the merged config, the
+options HiGHS was given and highspy's version are in the network's `n.meta`,
+and in `config/config_used.yaml` beside the run's report.
 
 ## Data formats
 
@@ -1133,8 +1174,8 @@ logs/
 Default level is `INFO`. Crank it up two ways:
 
 ```bash
-snakemake --profile profiles/default --cores 4 --config 'logging={level: DEBUG}'
-snakemake --profile profiles/default --cores 4 --verbose
+snakemake --cores 4 --config 'logging={level: DEBUG}'
+snakemake --cores 4 --verbose
 ```
 
 Noisy upstream libraries (atlite, cdsapi, urllib3, entsoe, pypsa, linopy, fiona,
@@ -1145,7 +1186,7 @@ matplotlib) sit at `WARNING` by default; lower the threshold via
 
 ```bash
 mkdir -p logs
-snakemake --profile profiles/default --cores 4 > logs/snakemake.log 2>&1 &
+snakemake --cores 4 > logs/snakemake.log 2>&1 &
 tail -F logs/snakemake.log logs/*/*.log
 ```
 
@@ -1231,13 +1272,6 @@ Claude Code agent that periodically tails `logs/overnight_downloads.log` +
 `logs/retrieve_area_cutout/*.log`, distinguishes "still working" from a real failure
 using the signals above, and reports/retries. Run it as a background task and let
 it wake on a timer.
-
-### HPC / cluster
-
-`profiles/slurm/config.yaml.template` is a SLURM executor placeholder. Copy it to
-`profiles/slurm/config.yaml`, fill in the `cluster:` line for your scheduler, and
-run `snakemake --profile profiles/slurm --jobs 200`. Script-side logging is
-unchanged — per-rule files still land under `logs/{rule}/`.
 
 ## Conventions & roadmap
 
