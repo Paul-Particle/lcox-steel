@@ -15,8 +15,6 @@ from pathlib import Path
 import geopandas as gpd
 import shapely
 
-from common._paths import DATA, SHAPES_RES
-
 if "snakemake" not in globals():
     from common._stubs import snakemake
 
@@ -25,25 +23,15 @@ from common._logging import configure_logging
 configure_logging(snakemake)
 log = logging.getLogger(__name__)
 
-# Standalone defaults
-ADMIN1_SHP = DATA / "shapes/ne_10m_admin_1_states_provinces/ne_10m_admin_1_states_provinces.zip"
-EEZ_SHP = DATA / "shapes/offshore_zones/eez_v12.zip"
-OUT_PARQUET = SHAPES_RES / "VIC1_offshore_geo.parquet"
-_ISO3 = "AUS"
-_REGION = "VIC"
-_ADMIN1_NAMES = ["Victoria"]
-_OFFSHORE_MAX_KM = 200.0
+ADMIN1_SHP = Path(snakemake.input.admin1)
+EEZ_SHP = Path(snakemake.input.offshore_zone)
+OUT_PARQUET = Path(snakemake.output[0])
+_ISO3 = snakemake.params.iso3
+_REGION = snakemake.params.region
+_ADMIN1_NAMES = snakemake.params.admin1_names
+_OFFSHORE_MAX_KM = float(snakemake.params.offshore_max_distance_km)
 # How finely each unit's coast is sampled for the nearest-coast split.
 COAST_SPACING_KM = 2.0
-
-if "snakemake" in globals() and hasattr(snakemake, "wildcards"):
-    ADMIN1_SHP = Path(snakemake.input.admin1)
-    EEZ_SHP = Path(snakemake.input.offshore_zone)
-    OUT_PARQUET = Path(snakemake.output[0])
-    _ISO3 = snakemake.params.iso3
-    _REGION = snakemake.params.region
-    _ADMIN1_NAMES = snakemake.params.admin1_names
-    _OFFSHORE_MAX_KM = float(snakemake.params.offshore_max_distance_km)
 
 
 def main() -> None:

@@ -29,7 +29,7 @@ CF weighting uses `cutout.indicatormatrix([geom])` — the **land-coverage fract
 of each cell against the Natural-Earth region polygon (EPSG:4326). Consumers:
 
 - `d1_area_average.py` — area-average CF (per_unit over the matrix).
-- `d2_bestsite_p95.py` — P95/best-site selection + resource summary.
+- `d2_bestsite_p95.py` — P95/best-site selection.
 - `d3_anchor_colo.py` — anchor P95 (reuses 07).
 - `03b` / `03c` — solar tilt-mix and candidate lattice (point-in-polygon mask).
 

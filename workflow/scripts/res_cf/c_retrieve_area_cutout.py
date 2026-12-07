@@ -30,7 +30,7 @@ import shutil
 
 import pandas as pd
 
-from common._paths import ATLITE_CACHE, CUTOUTS, SHAPES_RES
+from common._paths import ATLITE_CACHE
 from common._cutout_qc import ERA5_NATIVE_STEP_DEG, validate_cutout
 from common._cutout_cache import (
     CACHE_DIR,
@@ -46,50 +46,33 @@ if "snakemake" not in globals():
 from common._logging import configure_logging
 configure_logging(snakemake)
 log = logging.getLogger(__name__)
-# Standalone defaults
-_REGIONS_PATH = SHAPES_RES / "de_geo.parquet"
-_OFFSHORE_REGIONS_PATH = SHAPES_RES / "de_offshore_geo.parquet"
-_AREA = "DE_LU"
-_START_DATE = "20230101"
-_END_DATE = "20231231"
-_OUTPUT_PATH = CUTOUTS / "de_20230101_20231231.nc"
-_COARSE = False
-_BBOX_PAD_DEG = 1.0
-_CUTOUT_BBOX = None
-_MONTHLY_REQUESTS = False
-_CDS_POLL_INTERVAL_S = 30.0
-_CACHE_WARN_SIZE_GB = 100.0
-_MIN_FREE_DISK_GB = 20.0
-if "snakemake" in globals() and hasattr(snakemake, "wildcards"):
-    _REGIONS_PATH = Path(snakemake.input.regions)
-    _OFFSHORE_REGIONS_PATH = Path(snakemake.input.offshore_regions)
-    _AREA = snakemake.wildcards.area
-    _START_DATE = snakemake.wildcards.start_date
-    _END_DATE = snakemake.wildcards.end_date
-    _OUTPUT_PATH = Path(snakemake.output[0])
-    _COARSE = snakemake.params.coarse
-    _BBOX_PAD_DEG = snakemake.params.bbox_pad_deg
-    _CUTOUT_BBOX = snakemake.params.cutout_bbox
-    _MONTHLY_REQUESTS = snakemake.params.monthly_requests
-    _CDS_POLL_INTERVAL_S = snakemake.params.cds_poll_interval_s
-    _CACHE_WARN_SIZE_GB = snakemake.params.cache_warn_size_gb
-    _MIN_FREE_DISK_GB = snakemake.params.min_free_disk_gb
+_REGIONS_PATH = Path(snakemake.input.regions)
+_OFFSHORE_REGIONS_PATH = Path(snakemake.input.offshore_regions)
+_AREA = snakemake.wildcards.area
+_START_DATE = snakemake.wildcards.start_date
+_END_DATE = snakemake.wildcards.end_date
+_OUTPUT_PATH = Path(snakemake.output[0])
+_COARSE = snakemake.params.coarse
+_BBOX_PAD_DEG = snakemake.params.bbox_pad_deg
+_CUTOUT_BBOX = snakemake.params.cutout_bbox
+_MONTHLY_REQUESTS = snakemake.params.monthly_requests
+_CDS_POLL_INTERVAL_S = snakemake.params.cds_poll_interval_s
+_CACHE_WARN_SIZE_GB = snakemake.params.cache_warn_size_gb
+_MIN_FREE_DISK_GB = snakemake.params.min_free_disk_gb
+
+
 def _iso(yyyymmdd: str) -> str:
     return f"{yyyymmdd[:4]}-{yyyymmdd[4:6]}-{yyyymmdd[6:8]}"
 
-from pathlib import Path
 import atlite
 import geopandas as gpd
-
-REGIONS = _REGIONS_PATH
-OFFSHORE_REGIONS = _OFFSHORE_REGIONS_PATH 
 
 TMPDIR = ATLITE_CACHE
 
 
 def bounds_for(pad=1.0):
-    land_geom = gpd.read_parquet(REGIONS).to_crs(4326)
-    offshore_geom = gpd.read_parquet(OFFSHORE_REGIONS).to_crs(4326)
+    land_geom = gpd.read_parquet(_REGIONS_PATH).to_crs(4326)
+    offshore_geom = gpd.read_parquet(_OFFSHORE_REGIONS_PATH).to_crs(4326)
 
     geom = gpd.GeoSeries(
         list(land_geom.geometry) + list(offshore_geom.geometry),

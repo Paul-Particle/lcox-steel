@@ -14,7 +14,7 @@ import geopandas as gpd
 import numpy as np
 import yaml
 
-from common._paths import CUTOUTS, REPO_ROOT
+from common._paths import REPO_ROOT
 
 
 # ── Land-sea eligibility (issue #41) ─────────────────────────────────────────
@@ -201,21 +201,9 @@ def eligibility_mask_2d(cutout, geom, min_land_fraction: float = 0.0,
 
 
 def load_res_cf_cfg() -> dict:
-    """Read the `res_cf` config block from config/config.yaml (standalone-mode default).
-
-    Snakemake-driven runs receive this via snakemake.config instead.
-    """
+    """Read the `res_cf` config block from config/config.yaml, as the land-availability source reads it."""
     with open(REPO_ROOT / "config/config.yaml") as f:
         return yaml.safe_load(f)["res_cf"]
-
-
-def annual_cutout_path(area: str, year: int) -> Path:
-    """Return the path to the single annual atlite cutout for (area, year).
-
-    Matches the output pattern of the `retrieve_area_cutout` rule:
-    cutouts/{area}_{year}0101_{year}1231.nc
-    """
-    return CUTOUTS / f"{area}_{year}0101_{year}1231.nc"
 
 
 def cos_lat_weights(cutout) -> np.ndarray:

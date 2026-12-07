@@ -201,5 +201,3 @@ the assumptions' `res` block by the column's tech key.
   on past failures, logs to `logs/overnight_downloads.log` and ends with a QC
   summary. Pass the targets as arguments, e.g.
   `bash workflow/scripts/res_cf/download_cutouts_batch.sh cutouts/DEU_20240101_20241231.nc`.
-- Each Python script has hardcoded defaults at the top so it can run without
-  Snakemake.

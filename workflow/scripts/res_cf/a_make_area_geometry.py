@@ -32,9 +32,6 @@ from pathlib import Path
 import geopandas as gpd
 from shapely.geometry.base import BaseGeometry
 
-# ---- paths ----
-from common._paths import DATA, SHAPES_RES
-
 if "snakemake" not in globals():
     from common._stubs import snakemake
 
@@ -43,23 +40,13 @@ from common._logging import configure_logging
 configure_logging(snakemake)
 log = logging.getLogger(__name__)
 
-# Standalone defaults
-NE_SHP = DATA / "shapes/ne_110m_admin_0_countries/ne_110m_admin_0_countries.zip"
-OUT_PARQUET = SHAPES_RES / "de_geo.parquet"
-_AREA = "DE_LU"
-_ISO3 = "DEU"
-_REGION = "DE"
-_MAINLAND_BBOX = None
-_ADMIN1_NAMES = None
-
-if "snakemake" in globals() and hasattr(snakemake, "wildcards"):
-    NE_SHP = Path(snakemake.input[0])
-    OUT_PARQUET = Path(snakemake.output[0])
-    _AREA = snakemake.wildcards.area
-    _ISO3 = snakemake.params.iso3
-    _REGION = snakemake.params.region
-    _MAINLAND_BBOX = snakemake.params.mainland_bbox
-    _ADMIN1_NAMES = snakemake.params.admin1_names
+NE_SHP = Path(snakemake.input[0])
+OUT_PARQUET = Path(snakemake.output[0])
+_AREA = snakemake.wildcards.area
+_ISO3 = snakemake.params.iso3
+_REGION = snakemake.params.region
+_MAINLAND_BBOX = snakemake.params.mainland_bbox
+_ADMIN1_NAMES = snakemake.params.admin1_names
 
 
 def _one_country(world: gpd.GeoDataFrame, iso_a3: str) -> BaseGeometry:

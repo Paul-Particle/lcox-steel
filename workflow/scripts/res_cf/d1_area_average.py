@@ -5,7 +5,6 @@ import pandas as pd
 from scipy.sparse import diags
 
 import logging
-from common._paths import CUTOUTS, SHAPES_RES, TIMESERIES
 from scripts.res_cf._helpers_res_cf import cos_lat_weights, eligibility_matrix
 
 if "snakemake" not in globals():
@@ -16,37 +15,19 @@ from common._logging import configure_logging
 configure_logging(snakemake)
 log = logging.getLogger(__name__)
 
-REGIONS_PATH = SHAPES_RES / "de_geo.parquet" # was "data/shapes/regions.geojson"
-OFFSHORE_REGIONS_PATH = SHAPES_RES / "de_offshore_geo.parquet"
-OUTDIR = TIMESERIES / "DE_LU_wind-onshore_area-average_20230101_20231231.parquet"
-
-# --- set these for each standalone run ---
-CUTOUT_PATH = CUTOUTS / "de_20230101_20231231.nc"
-COUNTRY = "DE"
-# ----------------------------------
-
-_WIND_ONSHORE_TURBINE = "Vestas_V112_3MW"
-_WIND_OFFSHORE_TURBINE = "NREL_ReferenceTurbine_5MW_offshore"
-_PV_PANEL = "CSi"
-_PV_ORIENTATION = "latitude_optimal"
-_WIND_CF = {"smooth": False, "add_cutout_windspeed": True}
-_MIN_LAND_FRACTION = 0.98
-_ELIGIBILITY_SOURCE = "indicatormatrix"
-_TECH = "wind-onshore"
-if "snakemake" in globals() and hasattr(snakemake, "wildcards"):
-    _TECH = snakemake.wildcards.tech
-    CUTOUT_PATH = Path(snakemake.input.cutout)
-    REGIONS_PATH = Path(snakemake.input.regions)
-    OFFSHORE_REGIONS_PATH = Path(snakemake.input.offshore_regions)
-    OUTDIR = Path(snakemake.output[0])
-    COUNTRY = snakemake.params.region
-    _WIND_ONSHORE_TURBINE = snakemake.params.wind_onshore_turbine
-    _WIND_OFFSHORE_TURBINE = snakemake.params.wind_offshore_turbine
-    _PV_PANEL = snakemake.params.pv_panel
-    _PV_ORIENTATION = snakemake.params.pv_orientation
-    _WIND_CF = snakemake.params.wind_cf
-    _MIN_LAND_FRACTION = snakemake.params.min_land_fraction
-    _ELIGIBILITY_SOURCE = snakemake.params.eligibility_source
+_TECH = snakemake.wildcards.tech
+CUTOUT_PATH = Path(snakemake.input.cutout)
+REGIONS_PATH = Path(snakemake.input.regions)
+OFFSHORE_REGIONS_PATH = Path(snakemake.input.offshore_regions)
+OUTDIR = Path(snakemake.output[0])
+COUNTRY = snakemake.params.region
+_WIND_ONSHORE_TURBINE = snakemake.params.wind_onshore_turbine
+_WIND_OFFSHORE_TURBINE = snakemake.params.wind_offshore_turbine
+_PV_PANEL = snakemake.params.pv_panel
+_PV_ORIENTATION = snakemake.params.pv_orientation
+_WIND_CF = snakemake.params.wind_cf
+_MIN_LAND_FRACTION = snakemake.params.min_land_fraction
+_ELIGIBILITY_SOURCE = snakemake.params.eligibility_source
 _WIND_SMOOTH = _WIND_CF.get("smooth", False)
 _WIND_ADD_CUTOUT_WS = _WIND_CF.get("add_cutout_windspeed", True)
 

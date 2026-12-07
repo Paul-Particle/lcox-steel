@@ -9,18 +9,6 @@ Output: resources/shapes/{area}_offshore_geo.parquet — one row, (region, geome
 
 from pathlib import Path
 import geopandas as gpd
-from common._paths import DATA, SHAPES_RES
-
-
-
-EEZ_SHP = DATA / "shapes/offshore_zones/eez_v12.zip"
-OUT_PARQUET = SHAPES_RES / "de_offshore_geo.parquet"
-LAND_REGIONS = SHAPES_RES / "de_geo.parquet"
-
-# Standalone defaults
-_ISO3 = "DEU"
-_REGION = "DE"
-_OFFSHORE_MAX_KM = 200.0
 
 if "snakemake" not in globals():
     from common._stubs import snakemake
@@ -28,13 +16,13 @@ import logging
 from common._logging import configure_logging
 configure_logging(snakemake)
 log = logging.getLogger(__name__)
-if "snakemake" in globals() and hasattr(snakemake, "wildcards"):
-    EEZ_SHP = Path(snakemake.input.offshore_zone)
-    LAND_REGIONS = Path(snakemake.input.regions)
-    OUT_PARQUET = Path(snakemake.output[0])
-    _ISO3 = snakemake.params.iso3
-    _REGION = snakemake.params.region
-    _OFFSHORE_MAX_KM = float(snakemake.params.offshore_max_distance_km)
+
+EEZ_SHP = Path(snakemake.input.offshore_zone)
+LAND_REGIONS = Path(snakemake.input.regions)
+OUT_PARQUET = Path(snakemake.output[0])
+_ISO3 = snakemake.params.iso3
+_REGION = snakemake.params.region
+_OFFSHORE_MAX_KM = float(snakemake.params.offshore_max_distance_km)
 
 def main():
 
