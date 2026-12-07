@@ -206,7 +206,6 @@ def build_network(
     """
     if route not in ROUTES:
         raise ValueError(f"unknown route '{route}' — expected one of {ROUTES}")
-    plant = assumptions["plant"]
     transport_cfg = assumptions["transport"]
     stem = route_stem(route)
     is_export = route != stem
@@ -241,9 +240,7 @@ def build_network(
     else:
         _add_buses(n, route, deliver_steel)
 
-    _add_generators(n, cf_timeseries, assumptions["res"], origin_wacc, multisite=multisite,
-                    demand_site=demand_site,
-                    anchor_min_mw=assumptions["anchor"]["min_capacity_mw"])
+    _add_generators(n, cf_timeseries, assumptions["res"], origin_wacc, multisite=multisite)
     _add_battery(n, assumptions["battery"], origin_wacc, bus=elec_bus)
 
     if stem in _H2_ROUTES:
@@ -252,7 +249,7 @@ def build_network(
         _add_electrolyser(n, el_efficiency, el_cfg, origin_wacc, bus0=elec_bus)
         _add_h2_buffer(n, assumptions["h2_buffer"], origin_wacc)
 
-    steel_t_per_h = plant["steel_mt_per_year"] * 1e6 / HOURS_PER_YEAR
+    steel_t_per_h = assumptions["steel"]["final_demand_mt_per_year"] * 1e6 / HOURS_PER_YEAR
     _add_steel_load(n, steel_t_per_h,
                     bus=DELIVERED_STEEL_BUS if deliver_steel else "steel")
     _add_steel_store(n, assumptions["steel_store"], furnace_wacc, steel_t_per_h)
@@ -438,8 +435,6 @@ def _add_generators(
     res_cfg: dict,
     wacc: float,
     multisite: bool = False,
-    demand_site: str | None = None,
-    anchor_min_mw: float = 0.0,
 ) -> None:
     """Add one extendable RES generator per CF column, costed from assumptions.
 
@@ -471,17 +466,12 @@ def _add_generators(
             annuity_factor(wacc, cfg["financing_period"]) * cfg["capex_eur_per_mw"]
             + cfg["fom_eur_per_mw_per_year"]
         )
-        # The anchor cell is the plant site, so a scenario that asks what a
-        # project *here* costs can require that something is built here. Every
-        # other site stays free to come out at zero.
-        floor = anchor_min_mw if (multisite and name == demand_site) else 0.0
         n.add(
             "Generator",
             name,
             bus=bus,
             carrier=tech,
             p_nom_extendable=True,
-            p_nom_min=floor,
             capital_cost=cap_cost,
             marginal_cost=0.0,
             p_max_pu=cf_timeseries[col],
@@ -936,9 +926,8 @@ def _add_steel_store(
     The supply-side representation of periodic demand: production flexes to fill
     inventory while the flat steel load draws it down, so the plant decouples
     hourly production from steady delivery by carrying stock — demand itself
-    stays fixed. `max_weeks` caps the buffer at a realistic inventory horizon so
-    the flexibility can't degenerate into whole-year arbitrage; the annuitised
-    per-tonne capex keeps the built size unique and reportable.
+    stays fixed. The annuitised per-tonne capex sizes the buffer and keeps its
+    size unique and reportable; `max_weeks`, above a year of output, only bounds it.
     """
     cap_cost = annuity_factor(wacc, store_cfg["financing_period"]) * store_cfg["capex_eur_per_t"]
     e_nom_max = steel_t_per_h * store_cfg["max_weeks"] * 7 * 24
