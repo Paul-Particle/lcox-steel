@@ -123,8 +123,9 @@ lcox-steel/
 ├── cutouts/                        # atlite ERA5 cutouts (gitignored; see caching note)
 ├── .atlite-cache/                  # atlite scratch dir (gitignored)
 ├── results/                        # PyPSA networks (.nc), report CSVs, plots
-├── environment.yaml                # conda environment (lcox-steel)
-├── pyproject.toml                  # declares workflow/ as the installable package (see Setup)
+├── environment.yaml                # conda environment (deprecated; uv.lock replaces it)
+├── pyproject.toml                  # the installable package under workflow/ and its dependencies (see Setup)
+├── uv.lock                         # the dependencies' locked versions
 ├── __builtins__.pyi                # tells Pyright/Pylance about the `snakemake` object scripts receive
 └── CLAUDE.md                       # Snakefile/.smk style rules
 ```
@@ -133,14 +134,36 @@ Run Snakemake from the repo root — it auto-discovers `workflow/Snakefile`.
 
 ## Setup
 
-### 1. Conda environment
+### 1. Environment and package
+
+The dependencies are declared in `pyproject.toml` and locked in `uv.lock`;
+[uv](https://docs.astral.sh/uv/) installs them into the checkout's own `.venv`,
+together with the checkout itself as an editable package:
 
 ```bash
-conda env create -f environment.yaml
-conda activate lcox-steel
+uv sync
 git config core.hooksPath .githooks
-plotly_get_chrome -y        # once per machine: Chrome for Testing (~325 MB)
+uv run plotly_get_chrome -y   # once per machine: Chrome for Testing (~325 MB)
 ```
+
+Run everything through that environment: `uv run snakemake …`,
+`uv run pytest`, or activate it once per shell with `source .venv/bin/activate`
+(`.venv\Scripts\activate` on Windows).
+
+HiGHS comes from the fork
+[Paul-Particle/highs-hipo](https://github.com/Paul-Particle/highs-hipo), whose
+release wheels `pyproject.toml` names under `[tool.uv.sources]`: HiGHS as
+released plus options for its interior-point solver HiPO, which stock highspy
+rejects. The fork publishes wheels for Python 3.12 on macOS (Apple silicon),
+Linux (x86_64 and aarch64) and Windows (x86_64), so these are the platforms the
+lock covers. To check that the fork is installed:
+
+```bash
+uv run python -c "import highspy; print(highspy.Highs().setOptionValue('hipo_correctors', 3))"
+```
+
+prints `HighsStatus.kOk` with the fork and `HighsStatus.kError` with stock
+highspy.
 
 Static plot export (`write_image`, kaleido v1) needs a Chrome binary. Without one
 every PNG/SVG output fails with "Kaleido requires Google Chrome to be installed";
@@ -150,7 +173,7 @@ a Chrome already in `/Applications` works as well. HTML outputs need nothing.
 > The `commit-msg` hook strips email addresses from commit messages for privacy.
 > Bypass it for a single commit with `git commit --no-verify`.
 
-### 2. The package, installed per checkout
+### 2. The package, one install per checkout
 
 The code under `workflow/` is an installable package (`pyproject.toml`), with
 two top-level packages: `common` and `scripts`. Every module imports the others
@@ -158,21 +181,28 @@ through them (`from common._paths import DATA`,
 `from scripts.grid._helpers_grid import iso`), in Snakemake scripts and tests
 alike, never by a sibling module's bare name or through a `sys.path` insert.
 Nothing puts `workflow/` on `sys.path`, so a checkout that is not installed
-fails everywhere with `ModuleNotFoundError: No module named 'common'`. The
-dependencies are the conda environment's, so the package itself is installed
-with `--no-deps`.
+fails everywhere with `ModuleNotFoundError: No module named 'common'`.
 
-An editable install points at one checkout. **With a single checkout**, install
-it straight into the environment:
+`uv sync` installs the checkout it runs in, into that checkout's `.venv`. Every
+further checkout on the machine (git worktrees, copies under `~/lcox-runs`)
+needs its own `uv sync`; uv's cache makes that quick. To see which checkout an
+environment imports, run `uv run python -c "import common; print(common.__file__)"`.
+
+### The conda environment (deprecated)
+
+`environment.yaml` still builds a working conda environment, including the
+HiGHS fork, while the move to uv settles; it will be removed. With it the
+package is installed without its dependencies:
 
 ```bash
+conda env create -f environment.yaml
+conda activate lcox-steel
 pip install -e . --no-deps
 ```
 
-**With several checkouts on one machine** (git worktrees, copies under
-`~/lcox-runs`), give each its own small venv layered on the conda environment,
-so each imports its own code. Installing all of them into the shared
-environment would leave every checkout importing whichever was installed last.
+With several checkouts on one machine, give each its own venv layered on the
+conda environment, so each imports its own code, and run Snakemake and pytest
+through it with `python -m snakemake …` and `python -m pytest`:
 
 ```bash
 conda activate lcox-steel     # the venv needs the env's PROJ_DATA / GDAL_DATA
@@ -180,12 +210,6 @@ uv venv --system-site-packages --python "$CONDA_PREFIX/bin/python" .venv
 uv pip install --python .venv/bin/python -e . --no-deps
 source .venv/bin/activate     # in each new shell, after conda activate
 ```
-
-Inside such a venv, run Snakemake and pytest through the venv's Python:
-`python -m snakemake …` and `python -m pytest`. The bare `snakemake` command
-belongs to the conda environment and would run outside the venv. With the
-single-checkout install, `snakemake` works as it is. To see which checkout an
-environment imports, run `python -c "import common; print(common.__file__)"`.
 
 ### 3. External data files
 
