@@ -4,15 +4,13 @@ Lives next to its consumers (d1_area_average, d2_bestsite_p95,
 d3_anchor_colo) rather than in a top-level common/ module.
 The area-weighting helpers (cos_lat_weights, geom_area_weights, pick_p95_cell) and
 the land-sea eligibility helpers below are used by the active Snakemake pipeline
-(03/07/07b); the config/haversine helpers are also used by standalone analysis
-scripts.
+(03/07/07b); the haversine helper is also used by standalone analysis scripts.
 """
 
 from pathlib import Path
 
 import geopandas as gpd
 import numpy as np
-import yaml
 
 from common._paths import REPO_ROOT
 
@@ -73,12 +71,13 @@ def _load_land_geoms(path):
     return _LAND_GEOM_CACHE[key]
 
 
-def cell_availability_fraction(cutout, geom) -> np.ndarray:
+def cell_availability_fraction(cutout, geom, availability_settings: dict) -> np.ndarray:
     """Flat (n_cells,) land fraction from a finer coastline (availabilitymatrix).
 
     The `eligibility_source='availabilitymatrix'` path. Excludes sea using a
     high-res land polygon (config `res_cf.availability.land_shapes`, e.g. Natural
-    Earth 10 m land) rasterised at `res` m in the equal-area `crs`, then returns
+    Earth 10 m land) rasterised at `res` m in the equal-area `crs` (the
+    `availability_settings` a rule passes as params), then returns
     atlite's per-cell available fraction — 'fraction of cell that is land', the
     finer-coastline analogue of `cell_land_fraction` (which uses the coarse
     NE-110m outline). Same (y, x) C-order as `indicatormatrix`, so it drops into
@@ -89,10 +88,9 @@ def cell_availability_fraction(cutout, geom) -> np.ndarray:
     from shapely.geometry import box
     from atlite.gis import ExclusionContainer
 
-    cfg = load_res_cf_cfg().get("availability", {})
-    land_path = cfg.get("land_shapes", "data/shapes/ne_10m_land/ne_10m_land.zip")
-    crs = cfg.get("crs", 6933)
-    res = cfg.get("res", 200)
+    land_path = availability_settings["land_shapes"]
+    crs = availability_settings["crs"]
+    res = availability_settings["res"]
 
     p = Path(land_path)
     land = _load_land_geoms(p if p.is_absolute() else REPO_ROOT / p)
@@ -115,7 +113,7 @@ def cell_availability_fraction(cutout, geom) -> np.ndarray:
     return np.asarray(avail.values[0]).ravel()
 
 
-def cell_eligible_fraction(cutout, geom, source: str = "indicatormatrix") -> np.ndarray:
+def cell_eligible_fraction(cutout, geom, source: str, availability_settings: dict) -> np.ndarray:
     """Flat (n_cells,) eligible fraction from the configured `source`.
 
     Dispatches to `cell_land_fraction` (indicatormatrix, default) or
@@ -125,7 +123,7 @@ def cell_eligible_fraction(cutout, geom, source: str = "indicatormatrix") -> np.
     if source == "indicatormatrix":
         return cell_land_fraction(cutout, geom)
     if source == "availabilitymatrix":
-        return cell_availability_fraction(cutout, geom)
+        return cell_availability_fraction(cutout, geom, availability_settings)
     raise ValueError(
         f"Unknown eligibility_source {source!r}; expected one of {ELIGIBILITY_SOURCES}"
     )
@@ -147,20 +145,20 @@ def eligibility_mask(land_fraction: np.ndarray, min_land_fraction: float) -> np.
     return land_fraction >= min_land_fraction * wmax
 
 
-def eligibility_fraction_1d(cutout, geom, min_land_fraction: float = 0.0,
-                            source: str = "indicatormatrix") -> np.ndarray:
+def eligibility_fraction_1d(cutout, geom, min_land_fraction: float,
+                            source: str, availability_settings: dict) -> np.ndarray:
     """Flat (n_cells,) eligible fraction with sub-threshold cells zeroed.
 
     The core of the fix: take the per-cell eligible fraction from `source` and
     zero every cell below the land-sea cutoff. Shared by `eligibility_weights`
     (07/07b) and `eligibility_matrix` (03) so all consumers apply one rule.
     """
-    lf = cell_eligible_fraction(cutout, geom, source)
+    lf = cell_eligible_fraction(cutout, geom, source, availability_settings)
     return np.where(eligibility_mask(lf, min_land_fraction), lf, 0.0)
 
 
-def eligibility_weights(cutout, geom, min_land_fraction: float = 0.0,
-                        source: str = "indicatormatrix") -> np.ndarray:
+def eligibility_weights(cutout, geom, min_land_fraction: float,
+                        source: str, availability_settings: dict) -> np.ndarray:
     """Per-cell eligibility weight as a (y, x) array — 07/07b's P95/max/mean
     weights. Cells outside the region are already 0, so they stay excluded.
 
@@ -169,14 +167,14 @@ def eligibility_weights(cutout, geom, min_land_fraction: float = 0.0,
     decides membership on land coverage, cos(lat) turns the surviving fractions
     into area weights.
     """
-    frac = eligibility_fraction_1d(cutout, geom, min_land_fraction, source)
+    frac = eligibility_fraction_1d(cutout, geom, min_land_fraction, source, availability_settings)
     n_y = cutout.data.sizes["y"]
     n_x = cutout.data.sizes["x"]
     return (frac * cos_lat_weights(cutout)).reshape(n_y, n_x)
 
 
-def eligibility_matrix(cutout, geom, min_land_fraction: float = 0.0,
-                       source: str = "indicatormatrix"):
+def eligibility_matrix(cutout, geom, min_land_fraction: float,
+                       source: str, availability_settings: dict):
     """(1, n_cells) sparse weight matrix for atlite's per_unit aggregation (03's
     country mean). Row values are the thresholded eligible fraction per cell,
     scaled by cos(lat) for physical-area weighting (issue #37), so
@@ -185,25 +183,19 @@ def eligibility_matrix(cutout, geom, min_land_fraction: float = 0.0,
     """
     from scipy.sparse import csr_matrix
 
-    frac = eligibility_fraction_1d(cutout, geom, min_land_fraction, source)
+    frac = eligibility_fraction_1d(cutout, geom, min_land_fraction, source, availability_settings)
     return csr_matrix((frac * cos_lat_weights(cutout)).reshape(1, -1))
 
 
-def eligibility_mask_2d(cutout, geom, min_land_fraction: float = 0.0,
-                        source: str = "indicatormatrix") -> np.ndarray:
+def eligibility_mask_2d(cutout, geom, min_land_fraction: float,
+                        source: str, availability_settings: dict) -> np.ndarray:
     """Boolean (y, x) keep-mask for `geom` — the 2-D form of `eligibility_mask`,
     for AND-ing into cell-validity checks (e.g. 07b candidate selection).
     """
-    lf = cell_eligible_fraction(cutout, geom, source)
+    lf = cell_eligible_fraction(cutout, geom, source, availability_settings)
     n_y = cutout.data.sizes["y"]
     n_x = cutout.data.sizes["x"]
     return eligibility_mask(lf, min_land_fraction).reshape(n_y, n_x)
-
-
-def load_res_cf_cfg() -> dict:
-    """Read the `res_cf` config block from config/config.yaml, as the land-availability source reads it."""
-    with open(REPO_ROOT / "config/config.yaml") as f:
-        return yaml.safe_load(f)["res_cf"]
 
 
 def cos_lat_weights(cutout) -> np.ndarray:

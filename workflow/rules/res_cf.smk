@@ -128,6 +128,7 @@ rule area_average:
         wind_cf=lookup(dpath="res_cf/wind_cf", within=config),
         min_land_fraction=lookup(dpath="res_cf/min_land_fraction", within=config),
         eligibility_source=lookup(dpath="res_cf/eligibility_source", within=config),
+        availability=lookup(dpath="res_cf/availability", within=config),
     script:
         "../scripts/res_cf/d1_area_average.py"
 
@@ -152,6 +153,7 @@ rule bestsite_p95:
         wind_cf=lookup(dpath="res_cf/wind_cf", within=config),
         min_land_fraction=lookup(dpath="res_cf/min_land_fraction", within=config),
         eligibility_source=lookup(dpath="res_cf/eligibility_source", within=config),
+        availability=lookup(dpath="res_cf/availability", within=config),
     script:
         "../scripts/res_cf/d2_bestsite_p95.py"
 
@@ -176,6 +178,7 @@ rule anchor_colo:
         wind_cf=lookup(dpath="res_cf/wind_cf", within=config),
         min_land_fraction=lookup(dpath="res_cf/min_land_fraction", within=config),
         eligibility_source=lookup(dpath="res_cf/eligibility_source", within=config),
+        availability=lookup(dpath="res_cf/availability", within=config),
         anchor_colocation=lookup(dpath="res_cf/anchor_colocation", within=config),
     script:
         "../scripts/res_cf/d3_anchor_colo.py"

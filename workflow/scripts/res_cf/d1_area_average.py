@@ -28,6 +28,7 @@ _PV_ORIENTATION = snakemake.params.pv_orientation
 _WIND_CF = snakemake.params.wind_cf
 _MIN_LAND_FRACTION = snakemake.params.min_land_fraction
 _ELIGIBILITY_SOURCE = snakemake.params.eligibility_source
+_AVAILABILITY_SETTINGS = snakemake.params.availability
 _WIND_SMOOTH = _WIND_CF.get("smooth", False)
 _WIND_ADD_CUTOUT_WS = _WIND_CF.get("add_cutout_windspeed", True)
 
@@ -70,7 +71,8 @@ def main():
     # Offshore is sited on sea by design, so it keeps the raw indicatormatrix (no
     # cutoff, no source swap) but is still area-weighted by cos(lat) for #37.
     onshore_geom = gdf.geometry.iloc[0]
-    matrix = eligibility_matrix(cutout, onshore_geom, _MIN_LAND_FRACTION, _ELIGIBILITY_SOURCE)
+    matrix = eligibility_matrix(cutout, onshore_geom, _MIN_LAND_FRACTION, _ELIGIBILITY_SOURCE,
+                                _AVAILABILITY_SETTINGS)
     offshore_matrix = cutout.indicatormatrix(offshore_gdf).tocsr() @ diags(cos_lat_weights(cutout))
 
     if _TECH == "wind-onshore":

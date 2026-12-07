@@ -181,8 +181,9 @@ def build_anchor_scenario(cutout_path: Path, regions_path: Path,
                            max_radius_km: float, n_candidates: int,
                            threshold: float, w_coincidence: float,
                            w_correlation: float,
-                           min_land_fraction: float = 0.0,
-                           eligibility_source: str = "indicatormatrix") -> tuple[pd.Series, tuple[float, float], dict[str, list[dict]], dict[str, list[pd.Series]]]:
+                           min_land_fraction: float,
+                           eligibility_source: str,
+                           availability_settings: dict) -> tuple[pd.Series, tuple[float, float], dict[str, list[dict]], dict[str, list[pd.Series]]]:
     """Build one anchor's full co-located scenario: anchor series + anchor
     (x, y) + candidate lists + candidate series for the other two techs.
 
@@ -204,6 +205,7 @@ def build_anchor_scenario(cutout_path: Path, regions_path: Path,
         co, anchor_geom,
         0.0 if anchor_offshore else min_land_fraction,
         "indicatormatrix" if anchor_offshore else eligibility_source,
+        availability_settings,
     )
 
     anchor_y_idx, anchor_x_idx = pick_p95_cell(anchor_cf_year.mean("time"), anchor_weights)
@@ -224,6 +226,7 @@ def build_anchor_scenario(cutout_path: Path, regions_path: Path,
             co, tech_geom,
             0.0 if tech_offshore else min_land_fraction,
             "indicatormatrix" if tech_offshore else eligibility_source,
+            availability_settings,
         )
 
         found = find_top_candidates(
@@ -356,6 +359,7 @@ def main() -> None:
         coincidence_threshold, w_coincidence, w_correlation,
         snakemake.params.min_land_fraction,
         snakemake.params.eligibility_source,
+        snakemake.params.availability,
     )
 
     df, site_coords, anchor_meta = assemble_output(

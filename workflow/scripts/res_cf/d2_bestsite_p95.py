@@ -164,7 +164,8 @@ def main() -> None:
     min_land_fraction = 0.0 if offshore else snakemake.params.min_land_fraction
     eligibility_source = "indicatormatrix" if offshore else snakemake.params.eligibility_source
     weights = eligibility_weights(atlite.Cutout(path=str(cutout_path)), geom,
-                                  min_land_fraction, eligibility_source)
+                                  min_land_fraction, eligibility_source,
+                                  snakemake.params.availability)
 
     cell_mean = cf_year.mean("time").values
     y_idx, x_idx = pick_p95_cell(cell_mean, weights)
