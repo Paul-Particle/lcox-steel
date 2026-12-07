@@ -1,0 +1,9 @@
+# A Graviton instance on AWS running a batch: many solves side by side, one
+# thread each. Give the instance's memory on the command line, about nine
+# tenths of it, so the large solves are not started together:
+#   snakemake --resources mem_mb=$(( $(free -m | awk '/Mem:/{print $2}') * 9 / 10 ))
+# Select it with `export SNAKEMAKE_PROFILE=profiles/ppaul-aws`.
+configfile: overlay.yaml
+cores: all
+set-threads:
+  - solve_network=1

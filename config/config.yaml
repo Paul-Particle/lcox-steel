@@ -15,38 +15,16 @@ logging:
 # (config/.template.yaml and config/.template.csv) needs no CDS download, as it
 # sits on the shipped DEMO cutout, and doubles as the after-a-fresh-clone smoke
 # test:
-#   snakemake --configfile config/demo.yaml
-inputs:
-  assumptions: config/generated/assumptions.yaml
-  scenarios: config/generated/scenarios.csv
+#   snakemake --config assumptions=config/.template.yaml scenarios=config/.template.csv
+assumptions: config/generated/assumptions.yaml
+scenarios: config/generated/scenarios.csv
 
-# Solves run HiGHS as installed, with its defaults or the HIGHS_SOLVER,
-# HIGHS_CROSSOVER and HIGHS_THREADS environment variables. With hipo_fork enabled
-# they run HiPO, HiGHS's interior-point solver, with the options below instead
-# (HIGHS_THREADS still applies). Enable it with the overlay
-#   --configfile config/hipo_fork.yaml
-# The hipo_* options exist only in the HiGHS fork (README, Setup 3); a solve stops
-# if the installed highspy lacks any of them. We read only objectives and
-# capacities, so no crossover to a vertex. On our multi-year designs stock HiPO
-# mistakes slow progress for stagnation and falls back to IPX; three correctors
-# and a progress test fix that. HiPO's own feasibility target sits a tenth below
-# the tolerance HiGHS checks the final solution against, so the check after
-# postsolve passes. More static regularisation keeps HiPO's linear algebra
-# accurate near the optimum, and if it still breaks down there, HiPO offers its
-# best iterate to that check, not its last.
+# HiGHS's options for every solve, beside the threads the solve rule is given.
+# Empty: HiGHS as released, with its defaults. A machine's own options, HiPO's
+# included, go in its profile's overlay (profiles/<machine>/overlay.yaml); a
+# solve stops if the installed highspy rejects any of them.
 solving:
-  hipo_fork:
-    enabled: false
-    highs_options:
-      solver: hipo
-      run_crossover: "off"
-      hipo_correctors: 3
-      hipo_stagnation_min_progress: 0.1
-      hipo_feasibility_tolerance_factor: 0.1
-      hipo_primal_regularisation: 1.0e-10
-      hipo_dual_regularisation: 1.0e-8
-      hipo_check_best_iterate: true
-      ipm_iteration_limit: 500
+  options: {}
 
 entsoe:
   # Per-(area, data_type) downloads are pulled on demand by the scenario tables;

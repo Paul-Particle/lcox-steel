@@ -2,6 +2,12 @@ wildcard_constraints:
     area=r"[A-Z][A-Z0-9_]{1,5}",
     tech=r"wind-onshore|wind-offshore|solar",
 
+# The rules that read or write a cutout (up to ~9 GB on disk) state 7000 MB.
+# Machines that give Snakemake a memory budget (`resources: mem_mb=` in their
+# profile) then run them one at a time beside a small job: at 4000, two ran at
+# once and the big areas (AUS, BR_*) failed with errno 12 or a NetCDF HDF error.
+# Without a budget, mem_mb limits nothing.
+
 
 rule make_area_geometry:
     wildcard_constraints:
@@ -102,6 +108,8 @@ rule retrieve_area_cutout:
         cds_poll_interval_s=lookup(dpath="res_cf/cutout/cds_poll_interval_s", within=config),
         cache_warn_size_gb=lookup(dpath="res_cf/cutout/cache_warn_size_gb", within=config),
         min_free_disk_gb=lookup(dpath="res_cf/cutout/min_free_disk_gb", within=config),
+    resources:
+        mem_mb=7000,
     script:
         "../scripts/res_cf/c_retrieve_area_cutout.py"
 
@@ -129,6 +137,8 @@ rule area_average:
         min_land_fraction=lookup(dpath="res_cf/min_land_fraction", within=config),
         eligibility_source=lookup(dpath="res_cf/eligibility_source", within=config),
         availability=lookup(dpath="res_cf/availability", within=config),
+    resources:
+        mem_mb=7000,
     script:
         "../scripts/res_cf/d1_area_average.py"
 
@@ -154,6 +164,8 @@ rule bestsite_p95:
         min_land_fraction=lookup(dpath="res_cf/min_land_fraction", within=config),
         eligibility_source=lookup(dpath="res_cf/eligibility_source", within=config),
         availability=lookup(dpath="res_cf/availability", within=config),
+    resources:
+        mem_mb=7000,
     script:
         "../scripts/res_cf/d2_bestsite_p95.py"
 
@@ -180,5 +192,7 @@ rule anchor_colo:
         eligibility_source=lookup(dpath="res_cf/eligibility_source", within=config),
         availability=lookup(dpath="res_cf/availability", within=config),
         anchor_colocation=lookup(dpath="res_cf/anchor_colocation", within=config),
+    resources:
+        mem_mb=7000,
     script:
         "../scripts/res_cf/d3_anchor_colo.py"

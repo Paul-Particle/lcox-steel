@@ -1,0 +1,27 @@
+# The workflow's own Snakemake profile: Snakemake loads it on every run, beside
+# the machine's profile (profiles/<machine>/, named by SNAKEMAKE_PROFILE), and its
+# keys win over that profile's. It holds only what every machine shares; cores,
+# memory, solve threads and the solver options are the machine profile's.
+#
+# Per-rule log files (logs/{rule}/{wildcards}.log) are produced regardless,
+# via the `log:` directive on each rule.
+
+keep-going: true
+rerun-incomplete: true
+rerun-triggers:
+  - mtime
+  - params
+  - code
+  - input
+printshellcmds: false
+
+# The job scheduler solves a small MILP to pick jobs; PuLP's bundled CBC is an
+# x86-64 binary, which an Apple-silicon Mac without Rosetta cannot run, and
+# HiGHS is installed everywhere.
+scheduler-ilp-solver: HiGHS
+
+# Hide rule chatter and the engine progress line — per-rule logs and tqdm
+# bars carry the detail. Use --verbose for the loud view.
+quiet:
+  - progress
+  - rules

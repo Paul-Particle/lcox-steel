@@ -5,11 +5,11 @@ rule compile_report:
         # The run's rows: its origin, destination and route, and the variant each
         # tech was solved with. The solve reads the parquet, not its name, so the
         # table is where the variant survives.
-        scenario_table=lookup(dpath="inputs/scenarios", within=config),
+        scenario_table=lookup(dpath="scenarios", within=config),
         # Emission factors, freight legs, the grid fee, and the capex and
         # financing periods the cost leaves are split on, merged exactly as the
         # solve merged them, so a leaf is split on the numbers that priced it.
-        assumptions_base=lookup(dpath="inputs/assumptions", within=config),
+        assumptions_base=lookup(dpath="assumptions", within=config),
         assumptions_overlay=optional("config/overlays/{scenario}.yaml"),
         # The same grid series the solve priced against, the origin's and the
         # destination's, for the generation mix behind them.
@@ -28,6 +28,8 @@ rule compile_report:
         overlay="results/{scenario}/.runs/{scenario}_{run}/assumptions_{scenario}_{run}.overlay.yaml",
         base_assumptions="results/{scenario}/.runs/{scenario}_{run}/config/assumptions_base.yaml",
         merged_assumptions="results/{scenario}/.runs/{scenario}_{run}/config/assumptions_{scenario}_{run}_merged.yaml",
+        # And what solved it: the merged config, the solver options and highspy's version.
+        config_used="results/{scenario}/.runs/{scenario}_{run}/config/config_used.yaml",
     log:
         "logs/compile_report/{scenario}/{run}.log",
     script:
@@ -67,6 +69,10 @@ rule pick_best_run:
             "results/{item.scenario}/.runs/{item.scenario}_{item.run}/config/assumptions_{item.scenario}_{item.run}_merged.yaml",
             item=lookup(query="scenario == '{scenario}'", within=runs_df),
         ),
+        config_used=collect(
+            "results/{item.scenario}/.runs/{item.scenario}_{item.run}/config/config_used.yaml",
+            item=lookup(query="scenario == '{scenario}'", within=runs_df),
+        ),
     output:
         report="results/{scenario}/report_{scenario}.csv",
         diagnostic="results/{scenario}/.report_{scenario}_diag.csv",
@@ -74,6 +80,7 @@ rule pick_best_run:
         overlay="results/{scenario}/assumptions_{scenario}.overlay.yaml",
         base_assumptions="results/{scenario}/config/assumptions_base.yaml",
         merged_assumptions="results/{scenario}/config/assumptions_{scenario}_merged.yaml",
+        config_used="results/{scenario}/config/config_used.yaml",
         # Every run of the scenario, its ranking value, and which one was picked.
         runs="results/{scenario}/.runs/runs.csv",
     params:

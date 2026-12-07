@@ -12,9 +12,9 @@ NATURAL_EARTH_STATES = str(SHAPES_RAW / "ne_10m_admin_1_states_provinces" / "ne_
 EEZ_ZONES = str(SHAPES_RAW / "offshore_zones" / "eez_v12.zip")
 
 # One row per input series of a run, from the scenario table config.yaml names
-# under `inputs` (the generated one by default, the demo's with
-# `--configfile config/demo.yaml`).
-scenarios_df = pd.read_csv(config["inputs"]["scenarios"], comment="#", dtype=str)
+# under `scenarios` (the generated one by default, the demo's with
+# `--config assumptions=config/.template.yaml scenarios=config/.template.csv`).
+scenarios_df = pd.read_csv(config["scenarios"], comment="#", dtype=str)
 
 # One row per run: a scenario is one run, or one per market zone.
 runs_df = scenarios_df.drop_duplicates(["scenario", "run"])
@@ -40,9 +40,10 @@ include: "rules/viz.smk"
 
 
 # Default target: every scenario of the scenario table. The default table is
-# the one generated from the input workbook; `--configfile config/demo.yaml`
-# selects the template's instead, a small self-contained demo that runs after a
-# fresh clone with no CDS download, no EEZ/NE zips and no API keys. It ships a
+# the one generated from the input workbook; the demo's `--config` (see
+# config/config.yaml) selects the template's instead, a small self-contained
+# demo that runs after a fresh clone with no CDS download, no EEZ/NE zips and
+# no API keys. It ships a
 # pre-sliced Victoria (AUS) cutout for the DEMO area and its geo parquets, and
 # melts its export twins' iron in ES_SYN, a made-up Spain-like market.
 rule all:

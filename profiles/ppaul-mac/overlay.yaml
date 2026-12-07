@@ -1,0 +1,22 @@
+# Config overlay for this machine, merged over config/config.yaml.
+
+solving:
+  # HiPO, HiGHS's interior-point solver, with options from the HiGHS fork
+  # (README, Setup 1). Only objectives and capacities are read, so no crossover
+  # to a vertex. On the multi-year designs stock HiPO mistakes slow progress for
+  # stagnation and falls back to IPX; three correctors and a progress test fix
+  # that. HiPO's own feasibility target sits a tenth below the tolerance HiGHS
+  # checks the final solution against, so the check after postsolve passes. More
+  # static regularisation keeps HiPO's linear algebra accurate near the optimum,
+  # and if it still breaks down there, HiPO offers its best iterate to that
+  # check, not its last.
+  options:
+    solver: hipo
+    run_crossover: "off"
+    hipo_correctors: 3
+    hipo_stagnation_min_progress: 0.1
+    hipo_feasibility_tolerance_factor: 0.1
+    hipo_primal_regularisation: 1.0e-10
+    hipo_dual_regularisation: 1.0e-8
+    hipo_check_best_iterate: true
+    ipm_iteration_limit: 500
