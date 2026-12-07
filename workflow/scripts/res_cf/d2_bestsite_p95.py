@@ -61,6 +61,8 @@ import geopandas as gpd
 import logging
 import pyarrow as pa
 import pyarrow.parquet as pq
+from snakemake.script import Snakemake
+
 from common._logging import configure_logging
 from scripts.res_cf._helpers_res_cf import eligibility_weights, pick_p95_cell, weighted_percentile
 log = logging.getLogger(__name__)
@@ -163,7 +165,7 @@ def build_bestsite_cell_weights(cutout_path: Path, geom, tech: str, min_land_fra
     return weights
 
 
-def main() -> None:
+def main(snakemake: Snakemake) -> None:
     configure_logging(snakemake)
     area = snakemake.wildcards.area
     tech_key = snakemake.wildcards.tech
@@ -203,4 +205,4 @@ def main() -> None:
 
 
 if __name__ == "__main__":
-    main()
+    main(snakemake)

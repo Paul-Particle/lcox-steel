@@ -14,6 +14,7 @@ import shutil
 from pathlib import Path
 
 import pandas as pd
+from snakemake.script import Snakemake
 
 from common._logging import configure_logging
 from common._report_schema import read_report
@@ -21,7 +22,7 @@ from common._report_schema import read_report
 log = logging.getLogger(__name__)
 
 
-def main() -> None:
+def main(snakemake: Snakemake) -> None:
     """Rank the scenario's runs, copy the best one's files up and list them all."""
     configure_logging(snakemake)
     metric = snakemake.params.best_run_by
@@ -45,4 +46,4 @@ def main() -> None:
 
 
 if __name__ == "__main__":
-    main()
+    main(snakemake)

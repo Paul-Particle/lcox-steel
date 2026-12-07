@@ -14,6 +14,7 @@ import geopandas as gpd
 import numpy as np
 import plotly.graph_objects as go
 from shapely.geometry import MultiPolygon, Polygon
+from snakemake.script import Snakemake
 
 from common._logging import configure_logging
 from scripts.res_cf._helpers_res_cf import mask_cells_inside, pick_p95_cell, weighted_percentile
@@ -31,22 +32,7 @@ from scripts.viz.style import (
     save_figure,
 )
 
-configure_logging(snakemake)
 log = logging.getLogger(__name__)
-
-_AREA = snakemake.wildcards.area
-_TECH = snakemake.wildcards.tech
-_TECH_SNAKE_CASE = _TECH.replace("-", "_")
-_START_DATE = snakemake.wildcards.start_date
-_END_DATE = snakemake.wildcards.end_date
-_CUTOUT_PATH = Path(snakemake.input.cutout)
-_REGIONS_PATH = Path(snakemake.input.regions)
-_OFFSHORE_REGIONS_PATH = Path(snakemake.input.offshore_regions)
-_NATIONAL_MEAN_CF_PATH = Path(snakemake.input.area_average_cf)
-_REGION = snakemake.params.region
-_CONVERSION_SETTINGS = read_conversion_settings_from_rule_params(snakemake.params)
-_OUT = Path(snakemake.output.png)
-_SUMMARY_PATH = Path(snakemake.output.summary)
 
 
 def _find_best_cell(cell_mean, geom):
@@ -95,65 +81,81 @@ def _boundary_segments(geom) -> tuple[list[float], list[float]]:
     return xs, ys
 
 
-def write_resource_summary(cell_mean_values: np.ndarray, weights: np.ndarray, p95_cell_cf: float,
-                           p95_cell_lon: float, p95_cell_lat: float,
-                           p95_cell_x_idx: int, p95_cell_y_idx: int) -> None:
-    """One row: the area-weighted mean, P90 and P95 of the cell-mean CF, the best cell and the P95 cell."""
+def summarise_cell_mean_cf(cell_mean_values: np.ndarray, weights: np.ndarray) -> dict:
+    """The area-weighted mean, P90 and P95 of the cell-mean CF, and the best eligible cell's CF."""
     flat_cell_means = cell_mean_values.ravel()
     flat_weights = weights.ravel()
-    resource_summary = pd.DataFrame([{
-        "area": _AREA,
-        "tech": _TECH,
-        "start_date": _START_DATE,
-        "end_date": _END_DATE,
+    cell_mean_statistics = {
         "national_mean_cf": float(np.nansum(flat_cell_means * flat_weights) / np.nansum(flat_weights)),
         "p90_cf": weighted_percentile(flat_cell_means, flat_weights, 0.90),
         "p95_cf": weighted_percentile(flat_cell_means, flat_weights, 0.95),
         "best_cell_cf": float(np.nanmax(np.where(flat_weights > 0, flat_cell_means, np.nan))),
-        "p95_cell_cf": p95_cell_cf,
-        "p95_cell_lon": p95_cell_lon,
-        "p95_cell_lat": p95_cell_lat,
-        "p95_cell_x_idx": p95_cell_x_idx,
-        "p95_cell_y_idx": p95_cell_y_idx,
-    }])
-    resource_summary.to_csv(_SUMMARY_PATH, index=False)
-    log.info(f"wrote {_SUMMARY_PATH}")
+    }
+    return cell_mean_statistics
 
 
-def main() -> None:
-    """Build the CF grid, locate the P95 cell, and render the heatmap to PNG + HTML."""
-    _OUT.parent.mkdir(parents=True, exist_ok=True)
+def main(snakemake: Snakemake) -> None:
+    """Build the CF grid, locate the P95 cell, write the resource summary and render the heatmap."""
+    configure_logging(snakemake)
+    area = snakemake.wildcards.area
+    tech = snakemake.wildcards.tech
+    tech_snake_case = tech.replace("-", "_")
+    start_date = snakemake.wildcards.start_date
+    end_date = snakemake.wildcards.end_date
+    cutout_path = Path(snakemake.input.cutout)
+    regions_path = Path(snakemake.input.regions)
+    offshore_regions_path = Path(snakemake.input.offshore_regions)
+    area_average_cf_path = Path(snakemake.input.area_average_cf)
+    region_name = snakemake.params.region
+    conversion_settings = read_conversion_settings_from_rule_params(snakemake.params)
+    map_path = Path(snakemake.output.png)
+    summary_path = Path(snakemake.output.summary)
 
-    log.info(f"loading cutout {_CUTOUT_PATH}")
-    cutout = atlite.Cutout(str(_CUTOUT_PATH))
+    map_path.parent.mkdir(parents=True, exist_ok=True)
 
-    log.info(f"computing {_TECH} CF grid")
-    cf_grid = build_cf_year(_CUTOUT_PATH, _TECH_SNAKE_CASE, _CONVERSION_SETTINGS)
+    log.info(f"loading cutout {cutout_path}")
+    cutout = atlite.Cutout(str(cutout_path))
+
+    log.info(f"computing {tech} CF grid")
+    cf_grid = build_cf_year(cutout_path, tech_snake_case, conversion_settings)
     cell_mean = cf_grid.mean("time")
 
-    land_gdf = gpd.read_parquet(_REGIONS_PATH).to_crs(4326)
+    land_gdf = gpd.read_parquet(regions_path).to_crs(4326)
     land_geom = land_gdf.geometry.iloc[0]
-    geom = geometry_for_tech(_REGIONS_PATH, _OFFSHORE_REGIONS_PATH, _REGION, _TECH_SNAKE_CASE)
+    geom = geometry_for_tech(regions_path, offshore_regions_path, region_name, tech_snake_case)
 
-    if _TECH == "solar":
-        tech_detail = f"{_CONVERSION_SETTINGS['pv_orientation'].replace('_', '-')} orientation"
-    elif _TECH == "wind-onshore":
-        tech_detail = f"{_CONVERSION_SETTINGS['wind_onshore_turbine']} turbine"
-    elif _TECH == "wind-offshore":
-        tech_detail = f"{_CONVERSION_SETTINGS['wind_offshore_turbine']} turbine"
+    if tech == "solar":
+        tech_detail = f"{conversion_settings['pv_orientation'].replace('_', '-')} orientation"
+    elif tech == "wind-onshore":
+        tech_detail = f"{conversion_settings['wind_onshore_turbine']} turbine"
+    elif tech == "wind-offshore":
+        tech_detail = f"{conversion_settings['wind_offshore_turbine']} turbine"
     else:
-        tech_detail = _TECH
+        tech_detail = tech
 
     # The same weights and pick as bestsite_p95, so the star is the model's cell.
     weights = build_bestsite_cell_weights(
-        _CUTOUT_PATH, geom, _TECH_SNAKE_CASE, snakemake.params.min_land_fraction,
+        cutout_path, geom, tech_snake_case, snakemake.params.min_land_fraction,
         snakemake.params.eligibility_source, snakemake.params.availability,
     )
     y_idx, x_idx = pick_p95_cell(cell_mean, weights)
     p95_lat = float(cutout.data.coords["y"].isel(y=y_idx))
     p95_lon = float(cutout.data.coords["x"].isel(x=x_idx))
     p95_cf  = float(cell_mean.isel(y=y_idx, x=x_idx))
-    write_resource_summary(cell_mean.values, weights, p95_cf, p95_lon, p95_lat, x_idx, y_idx)
+    resource_summary = pd.DataFrame([{
+        "area": area,
+        "tech": tech,
+        "start_date": start_date,
+        "end_date": end_date,
+        **summarise_cell_mean_cf(cell_mean.values, weights),
+        "p95_cell_cf": p95_cf,
+        "p95_cell_lon": p95_lon,
+        "p95_cell_lat": p95_lat,
+        "p95_cell_x_idx": x_idx,
+        "p95_cell_y_idx": y_idx,
+    }])
+    resource_summary.to_csv(summary_path, index=False)
+    log.info(f"wrote {summary_path}")
     log.info(f"P95 cell: lat={p95_lat:.2f} lon={p95_lon:.2f} cf={p95_cf:.3f}")
     by_idx, bx_idx = _find_best_cell(cell_mean, geom)
     best_lat = float(cutout.data.coords["y"].isel(y=by_idx))
@@ -161,7 +163,7 @@ def main() -> None:
     best_cf  = float(cell_mean.isel(y=by_idx, x=bx_idx))
     log.info(f"Best cell: lat={best_lat:.2f} lon={best_lon:.2f} cf={best_cf:.3f}")
 
-    area_average_cf = _area_average_cf(_NATIONAL_MEAN_CF_PATH, _TECH)
+    area_average_cf = _area_average_cf(area_average_cf_path, tech)
     grid_mean_cf = _grid_mean_unweighted(cell_mean, geom)
 
     lons = cutout.data.coords["x"].values
@@ -192,7 +194,7 @@ def main() -> None:
         name="land boundary",
     ))
 
-    if _TECH == "wind-offshore":
+    if tech == "wind-offshore":
         offshore_bx, offshore_by = _boundary_segments(geom)
         fig.add_trace(go.Scatter(
             x=offshore_bx, y=offshore_by,
@@ -252,15 +254,15 @@ def main() -> None:
 
     apply_header(
         fig,
-        title=f"{_REGION} — {_TECH} mean annual CF ({_START_DATE[:4]})",
+        title=f"{region_name} — {tech} mean annual CF ({start_date[:4]})",
         subtitle=f"{tech_detail} · P95 and best site marked",
         fig_width=900, fig_height=720,
         margin_l=70, margin_r=120, margin_t=90, margin_b=70,
         show_logo=False,   # the colorbar already occupies the bottom-right corner
     )
-    saved = save_figure(fig, _OUT.parent, _OUT.stem)
+    saved = save_figure(fig, map_path.parent, map_path.stem)
     log.info(f"saved {' + '.join(saved)}")
 
 
 if __name__ == "__main__":
-    main()
+    main(snakemake)

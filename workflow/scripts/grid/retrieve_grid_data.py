@@ -17,6 +17,8 @@ workflow uses — DEU's prices come from DE_LU.
 
 import logging
 
+from snakemake.script import Snakemake
+
 from common._logging import configure_logging
 from scripts.grid import _canada
 from scripts.grid import _entsoe
@@ -24,7 +26,6 @@ from scripts.grid import _nem
 from scripts.grid import _ons
 from scripts.grid import _synthetic
 
-configure_logging(snakemake)
 log = logging.getLogger(__name__)
 
 # Alberta and Ontario are separate markets rather than one "canada" source: they
@@ -40,8 +41,9 @@ SOURCES = {
 }
 
 
-def main() -> None:
+def main(snakemake: Snakemake) -> None:
     """Route the request to the source that carries this area's prices."""
+    configure_logging(snakemake)
     area = snakemake.wildcards.area
     market = snakemake.params.market
     market_area = snakemake.params.market_area
@@ -65,4 +67,4 @@ def main() -> None:
 
 
 if __name__ == "__main__":
-    main()
+    main(snakemake)

@@ -80,7 +80,7 @@ def test_a_run_is_a_column_and_a_field_is_a_row(tmp_path):
     assert read_report(diagnostic_path).at["s_VIC1", "run"] == "VIC1"
 
 
-def _pick(tmp_path, monkeypatch, costs):
+def _pick(tmp_path, costs):
     """Run pick_best_run over one scenario whose runs cost `costs` ({run: lcos_eur_per_t_steel})."""
     inputs = {name: [] for name in RUN_FILES}
     for run, cost in costs.items():
@@ -95,19 +95,18 @@ def _pick(tmp_path, monkeypatch, costs):
             (run_dir / name).write_text(f"{name} of {run}")
             inputs[name].append(run_dir / name)
     outputs = {name: tmp_path / name for name in RUN_FILES}
-    monkeypatch.setattr(pick_best_run, "snakemake", SimpleNamespace(
+    pick_best_run.main(SimpleNamespace(
         input=SimpleNamespace(**inputs),
         output=SimpleNamespace(**outputs, runs=tmp_path / ".runs" / "runs.csv"),
         params=SimpleNamespace(best_run_by="lcos_eur_per_t_steel"),
         wildcards=SimpleNamespace(scenario="s"),
-    ), raising=False)
-    pick_best_run.main()
+    ))
     picked = pd.read_csv(tmp_path / ".runs" / "runs.csv")
     return picked
 
 
-def test_the_cheapest_zone_stands_for_its_scenario(tmp_path, monkeypatch):
-    picked = _pick(tmp_path, monkeypatch, {"VIC1": 900.0, "NSW1": 820.0, "QLD1": 875.0})
+def test_the_cheapest_zone_stands_for_its_scenario(tmp_path):
+    picked = _pick(tmp_path, {"VIC1": 900.0, "NSW1": 820.0, "QLD1": 875.0})
 
     assert list(picked.loc[picked["picked"], "run"]) == ["NSW1"]
     assert len(picked) == 3, "every run is listed, the losers included"
@@ -115,15 +114,15 @@ def test_the_cheapest_zone_stands_for_its_scenario(tmp_path, monkeypatch):
     assert read_report(tmp_path / "report").iloc[0]["origin"] == "NSW1"
 
 
-def test_a_single_run_stands_for_its_scenario(tmp_path, monkeypatch):
-    picked = _pick(tmp_path, monkeypatch, {"DEU": 1010.0})
+def test_a_single_run_stands_for_its_scenario(tmp_path):
+    picked = _pick(tmp_path, {"DEU": 1010.0})
 
     assert list(picked["picked"]) == [True]
     assert (tmp_path / "merged_assumptions").read_text() == "merged_assumptions of DEU"
 
 
-def test_a_run_without_the_metric_is_not_picked_over_one_with_it(tmp_path, monkeypatch):
-    picked = _pick(tmp_path, monkeypatch, {"VIC1": float("nan"), "NSW1": 820.0})
+def test_a_run_without_the_metric_is_not_picked_over_one_with_it(tmp_path):
+    picked = _pick(tmp_path, {"VIC1": float("nan"), "NSW1": 820.0})
 
     assert list(picked.loc[picked["picked"], "run"]) == ["NSW1"]
 

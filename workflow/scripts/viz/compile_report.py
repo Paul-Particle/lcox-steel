@@ -15,8 +15,10 @@ import numpy as np
 import pandas as pd
 import pypsa
 import yaml
+from snakemake.script import Snakemake
 
 from common._constants import H2_LHV_KWH_PER_KG
+
 from common._logging import configure_logging
 from common._report_schema import (
     COST_GROUP_PARENT,
@@ -1645,7 +1647,7 @@ def input_variants(rows: pd.DataFrame, origin: str) -> dict:
     return {variant_field(row.tech): row.variant for row in own.itertuples()}
 
 
-def main() -> None:
+def main(snakemake: Snakemake) -> None:
     """Summarise one solved run into its report and the hidden diagnostic beside it.
 
     The run's rows in its scenario table name its origin, destination and route,
@@ -1719,4 +1721,4 @@ def main() -> None:
 
 
 if __name__ == "__main__":
-    main()
+    main(snakemake)

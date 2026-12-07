@@ -22,6 +22,7 @@ pd.options.mode.string_storage = "python"
 import geopandas as gpd
 import pyarrow.parquet as pq
 import pypsa
+from snakemake.script import Snakemake
 
 from scripts.solve._helpers_solve import find_transport_legs, read_run_inputs
 from scripts.solve.build_network import build_network, load_assumptions
@@ -156,7 +157,7 @@ def _tie_battery_inverter(n: pypsa.Network, snapshots) -> None:
     )
 
 
-def main() -> None:
+def main(snakemake: Snakemake) -> None:
     """Assemble rule inputs, build and solve the network, export it to netCDF.
 
     The run's rows in its scenario table say what each input series is for (see
@@ -325,4 +326,4 @@ def main() -> None:
 
 
 if __name__ == "__main__":
-    main()
+    main(snakemake)

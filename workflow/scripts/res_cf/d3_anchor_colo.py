@@ -65,6 +65,7 @@ import xarray as xr
 import atlite
 import pyarrow as pa
 import pyarrow.parquet as pq
+from snakemake.script import Snakemake
 
 from common._logging import configure_logging
 from scripts.res_cf._helpers_res_cf import (
@@ -82,7 +83,6 @@ from scripts.res_cf.d2_bestsite_p95 import (
     read_conversion_settings_from_rule_params,
 )
 
-configure_logging(snakemake)
 log = logging.getLogger(__name__)
 
 TECHS = ["wind_onshore", "wind_offshore", "solar"]  # snake_case: 07's convention
@@ -331,7 +331,8 @@ def write_parquet(df: pd.DataFrame, site_coords: dict, anchor_meta: dict,
     pq.write_table(table, str(out_path))
 
 
-def main() -> None:
+def main(snakemake: Snakemake) -> None:
+    configure_logging(snakemake)
     area = snakemake.wildcards.area
     anchor_tech_key = snakemake.wildcards.tech
     anchor_tech = anchor_tech_key.replace("-", "_")  # 07's functions use snake_case
@@ -376,4 +377,4 @@ def main() -> None:
 
 
 if __name__ == "__main__":
-    main()
+    main(snakemake)
