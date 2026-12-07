@@ -440,6 +440,32 @@ not read. In both copies, three unfilled rows carry the model's names:
 `grid.connection_financing_period`, `transmission.financing_period` and
 `transmission.capex_eur_per_mw_per_km`.
 
+The workbook it reads also takes the values that come from Steel IQ from
+v3.0.0 (Systemiq, `master_input_v3.0.0.xlsx`) where the workbook as received
+has v1.2/v1.3's. The previous version, with v1.2/v1.3's values and otherwise
+the same, is kept beside it as
+`Assumptions_yaml_inputs_steel_iq_v1.2-v1.3.xlsx`, which the generator does
+not read:
+
+| Row | v1.2/v1.3 | v3.0.0 |
+|---|---|---|
+| `dri.capex_eur_per_t` | 581.28 | 781.10 (× 860/640 USD) |
+| `eaf.capex_eur_per_t` | 372.38 | 499.54 (× 550/410) |
+| `moe.capex_eur_per_t` | 1453.20 | 1934.58 (× 2130/1600) |
+| `ewin.capex_eur_per_t` | 726.60 | 962.75 (× 1060/800) |
+| `eaf_dri.iron_t_per_t_steel` | 1.17 | 1.15 (1.1511) |
+| `finance.other.eu_wacc` / `noneu_wacc` | 0.071 / 0.111 | 0.075 / 0.122 |
+| `finance.res.eu_wacc` / `noneu_wacc` | 0.035 / 0.077 | 0.067 / 0.114 |
+
+The capex rows keep the workbook's own USD-to-EUR conversion. The WACC rows are,
+as in the received workbook, unweighted means of Steel IQ's country values over
+the 27 EU and the 221 other countries; v3.0.0 gives a WACC per technology, and
+its DRI row stands in for "other". The rows Steel IQ v3.0.0 leaves unchanged
+(fixed O&M, the energy use of the shaft, EAF and MOE, the 1.04 iron per t steel
+of MOE and EWIN, which already is v3.0.0's) and the rows taken from elsewhere
+(H2 per t DRI, EWIN electricity, ore and gas prices) are as received. The
+generator does not read the `finance.res` rows yet (`UNREAD_ROWS`).
+
 ### The demo
 
 The template's five scenarios, `demo-h2-dri-eaf`, `demo-moe-eaf`, their
