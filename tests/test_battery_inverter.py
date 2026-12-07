@@ -95,13 +95,16 @@ def test_without_the_shared_rating_the_battery_charges_and_discharges_at_full_po
     """The premise: paid to waste power, the two links together exceed the one rating.
 
     The charger runs at its full rating, and the cyclic store can give back only
-    what reaches it, ETA of the charge, which reaches the grid at ETA again.
+    what reaches it, ETA of the charge, which reaches the grid at ETA again. Only
+    the total over the hours is fixed: how the discharge spreads over them is an
+    equally cheap choice each solver makes its own way.
     """
     n = _battery_paid_to_waste_network()
     n.optimize(solver_name="highs")
 
     charge, discharge = _grid_side_flows(n)
-    assert (charge + discharge).max() == pytest.approx(INVERTER_MAX_MW * (1 + ETA**2))
+    hours = len(n.snapshots)
+    assert (charge + discharge).sum() == pytest.approx(hours * INVERTER_MAX_MW * (1 + ETA**2))
     assert (charge + discharge).max() > INVERTER_MAX_MW
 
 
