@@ -6,10 +6,47 @@ build-backend = "setuptools.build_meta"
 name = "lcox-steel"
 version = "0.1.0"
 description = "Levelised cost of green steel: PyPSA + Snakemake workflow"
-requires-python = ">=3.12"
-# The dependencies are the conda environment's (environment.yaml), so the package
-# is installed with --no-deps on top of it. See "Setup" in README.md.
-dependencies = []
+requires-python = "==3.12.*"
+dependencies = [
+    # Data handling
+    "pandas",
+    "pyarrow",
+    "numpy",
+    "scipy",
+    "scikit-learn",
+    "xarray",
+    "openpyxl",
+    # Grid / market data
+    "entsoe-py",
+    "country_converter",
+    "python-dotenv",
+    "nemosis",
+    "requests",
+    # Capacity factor pipeline (atlite + ERA5)
+    "atlite",
+    "geopandas",
+    "pyogrio",
+    # PyPSA investment model, solved with HiGHS from the fork (see [tool.uv.sources])
+    "pypsa>=1.0",
+    "highspy==1.16.1+hipo.1",
+    "highspy-extras==1.16.1",
+    # Visualisation
+    "matplotlib",
+    "seaborn",
+    "plotly",
+    "kaleido",
+    # Config & workflow
+    "pyyaml",
+    "snakemake>=9",
+    "tqdm",
+]
+
+[dependency-groups]
+dev = [
+    "pytest",
+    "jupyter",
+    "nbstripout",
+]
 
 [tool.setuptools.packages.find]
 where = ["workflow"]
@@ -18,3 +55,22 @@ include = ["common*", "scripts*"]
 [tool.ruff]
 # Snakemake puts `snakemake` into each rule script's globals.
 builtins = ["snakemake"]
+
+[tool.uv]
+# The platforms the HiGHS fork publishes wheels for.
+environments = [
+    "sys_platform == 'darwin' and platform_machine == 'arm64'",
+    "sys_platform == 'linux' and platform_machine == 'x86_64'",
+    "sys_platform == 'linux' and platform_machine == 'aarch64'",
+    "sys_platform == 'win32' and platform_machine == 'AMD64'",
+]
+
+[tool.uv.sources]
+# HiGHS with HiPO's extra options, from the release wheels of
+# github.com/Paul-Particle/highs-hipo. Stock highspy rejects those options.
+highspy = [
+    { url = "https://github.com/Paul-Particle/highs-hipo/releases/download/v1.16.1-hipo.1/highspy-1.16.1%2Bhipo.1-cp312-cp312-macosx_11_0_arm64.whl", marker = "sys_platform == 'darwin'" },
+    { url = "https://github.com/Paul-Particle/highs-hipo/releases/download/v1.16.1-hipo.1/highspy-1.16.1%2Bhipo.1-cp312-cp312-manylinux_2_24_x86_64.manylinux_2_28_x86_64.whl", marker = "sys_platform == 'linux' and platform_machine == 'x86_64'" },
+    { url = "https://github.com/Paul-Particle/highs-hipo/releases/download/v1.16.1-hipo.1/highspy-1.16.1%2Bhipo.1-cp312-cp312-manylinux_2_24_aarch64.manylinux_2_28_aarch64.whl", marker = "sys_platform == 'linux' and platform_machine == 'aarch64'" },
+    { url = "https://github.com/Paul-Particle/highs-hipo/releases/download/v1.16.1-hipo.1/highspy-1.16.1%2Bhipo.1-cp312-cp312-win_amd64.whl", marker = "sys_platform == 'win32'" },
+]

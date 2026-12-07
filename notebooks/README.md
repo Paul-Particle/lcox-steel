@@ -14,7 +14,8 @@ filter command itself is per-clone git config. After cloning, run once:
 nbstripout --install
 ```
 
-`nbstripout` ships in `environment.yaml`. Without this step, notebooks still
+`nbstripout` is in the `dev` dependency group, which `uv sync` installs
+(run it as `uv run nbstripout --install`). Without this step, notebooks still
 work — the filter entry is simply a no-op, so outputs could sneak into a commit.
 `git add`/`git commit` handle the stripping automatically once it's installed.
 
