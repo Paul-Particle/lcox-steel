@@ -22,9 +22,6 @@ House conventions worth knowing:
   files in assets/) so self-contained HTML renders it without a network; for
   static PNG export via kaleido the font must be installed on the OS, otherwise
   Plotly falls back to a default sans-serif (colors/layout are unaffected).
-
-This is an imported module, not a Snakemake-invoked script, so it carries no
-stub-fallback / hardcoded-default block.
 """
 
 import base64

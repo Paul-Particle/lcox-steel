@@ -44,10 +44,6 @@ from scripts.solve._helpers_solve import (
     annuity_factor, deep_merge, find_transport_legs, mean_year_hours, read_run_inputs,
 )
 
-if "snakemake" not in globals():
-    from common._stubs import snakemake
-
-configure_logging(snakemake)
 log = logging.getLogger(__name__)
 
 # The grid carriers that store rather than generate, as both downloaders name
@@ -1656,6 +1652,7 @@ def main() -> None:
     and the variant each tech was solved with; the netCDF name carries none of
     them. One summary row via `extract_summary`, then the two files.
     """
+    configure_logging(snakemake)
     scenario_name = snakemake.wildcards.scenario
     run_name = snakemake.wildcards.run
     run_inputs = read_run_inputs(Path(snakemake.input.scenario_table), scenario_name,

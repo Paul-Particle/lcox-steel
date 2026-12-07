@@ -14,9 +14,6 @@ import numpy as np
 import plotly.graph_objects as go
 from shapely.geometry import MultiPolygon, Polygon
 
-if "snakemake" not in globals():
-    from common._stubs import snakemake
-
 from common._logging import configure_logging
 from scripts.res_cf._helpers_res_cf import geom_area_weights, mask_cells_inside, pick_p95_cell
 from scripts.viz.style import (

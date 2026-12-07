@@ -66,9 +66,6 @@ import atlite
 import pyarrow as pa
 import pyarrow.parquet as pq
 
-if "snakemake" not in globals():
-    from common._stubs import snakemake
-
 from common._logging import configure_logging
 from scripts.res_cf._helpers_res_cf import (
     eligibility_mask_2d,

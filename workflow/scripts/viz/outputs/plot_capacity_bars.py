@@ -20,9 +20,6 @@ import pandas as pd
 import plotly.graph_objects as go
 from plotly.subplots import make_subplots
 
-if "snakemake" not in globals():
-    from common._stubs import snakemake
-
 from common._constants import HOURS_PER_YEAR
 from common._logging import configure_logging
 from common._report_schema import read_report

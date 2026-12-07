@@ -55,12 +55,8 @@ import xarray as xr
 import atlite
 import geopandas as gpd
 import logging
-if "snakemake" not in globals():
-    from common._stubs import snakemake
-
 from common._logging import configure_logging
 from scripts.res_cf._helpers_res_cf import eligibility_weights, pick_p95_cell
-configure_logging(snakemake)
 log = logging.getLogger(__name__)
 
 
@@ -144,6 +140,7 @@ def get_cell_coords(cf_year: xr.DataArray, y_idx: int, x_idx: int) -> tuple[floa
 
 
 def main() -> None:
+    configure_logging(snakemake)
     area = snakemake.wildcards.area
     tech_key = snakemake.wildcards.tech
     tech = tech_key.replace("-", "_")

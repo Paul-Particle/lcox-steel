@@ -104,8 +104,7 @@ lcox-steel/
 │       ├── _provenance.py          # content digests of a solve's inputs (inputs_hash)
 │       ├── _constants.py           # physical constants (e.g. H2 LHV)
 │       ├── _logging.py             # configure_logging + tqdm progress wrapper
-│       ├── _paths.py               # repo-relative path roots
-│       └── _stubs.py               # snakemake object stub for linters/IDEs
+│       └── _paths.py               # repo-relative path roots
 ├── config/
 │   ├── config.yaml                 # pipeline knobs, the inputs to run, area registry
 │   ├── demo.yaml                   # runs the template instead: `--configfile config/demo.yaml`
@@ -126,7 +125,8 @@ lcox-steel/
 ├── results/                        # PyPSA networks (.nc), report CSVs, plots
 ├── environment.yaml                # conda environment (lcox-steel)
 ├── pyproject.toml                  # declares workflow/ as the installable package (see Setup)
-└── CLAUDE.md                       # project conventions (logging, Snakefile style)
+├── __builtins__.pyi                # tells Pyright/Pylance about the `snakemake` object scripts receive
+└── CLAUDE.md                       # Snakefile/.smk style rules
 ```
 
 Run Snakemake from the repo root — it auto-discovers `workflow/Snakefile`.

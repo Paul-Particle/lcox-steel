@@ -14,3 +14,7 @@ dependencies = []
 [tool.setuptools.packages.find]
 where = ["workflow"]
 include = ["common*", "scripts*"]
+
+[tool.ruff]
+# Snakemake puts `snakemake` into each rule script's globals.
+builtins = ["snakemake"]

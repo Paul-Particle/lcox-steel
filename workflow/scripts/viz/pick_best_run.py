@@ -18,15 +18,12 @@ import pandas as pd
 from common._logging import configure_logging
 from common._report_schema import read_report
 
-if "snakemake" not in globals():
-    from common._stubs import snakemake
-
-configure_logging(snakemake)
 log = logging.getLogger(__name__)
 
 
 def main() -> None:
     """Rank the scenario's runs, copy the best one's files up and list them all."""
+    configure_logging(snakemake)
     metric = snakemake.params.best_run_by
     # One row per run, in the order the rule collected their files.
     runs = pd.concat([read_report(path) for path in snakemake.input.diagnostic], ignore_index=True)

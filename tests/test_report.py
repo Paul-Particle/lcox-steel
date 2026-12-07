@@ -100,7 +100,7 @@ def _pick(tmp_path, monkeypatch, costs):
         output=SimpleNamespace(**outputs, runs=tmp_path / ".runs" / "runs.csv"),
         params=SimpleNamespace(best_run_by="lcos_eur_per_t_steel"),
         wildcards=SimpleNamespace(scenario="s"),
-    ))
+    ), raising=False)
     pick_best_run.main()
     picked = pd.read_csv(tmp_path / ".runs" / "runs.csv")
     return picked

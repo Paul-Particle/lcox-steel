@@ -15,9 +15,6 @@ from pathlib import Path
 import geopandas as gpd
 import shapely
 
-if "snakemake" not in globals():
-    from common._stubs import snakemake
-
 from common._logging import configure_logging
 
 configure_logging(snakemake)

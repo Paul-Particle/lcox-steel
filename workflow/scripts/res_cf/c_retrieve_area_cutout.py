@@ -41,8 +41,6 @@ from common._cutout_cache import (
     warn_if_low_disk,
 )
 from common._cds_monitor import cds_progress_logger
-if "snakemake" not in globals():
-    from common._stubs import snakemake
 from common._logging import configure_logging
 configure_logging(snakemake)
 log = logging.getLogger(__name__)

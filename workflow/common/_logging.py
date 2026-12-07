@@ -8,9 +8,6 @@ Usage in a script
     import logging
     from common._logging import configure_logging, progress
 
-    if "snakemake" not in globals():
-        from common._stubs import snakemake
-
     configure_logging(snakemake)
     log = logging.getLogger(__name__)
 

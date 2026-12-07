@@ -30,10 +30,6 @@ from common._logging import configure_logging
 from common._paths import REPO_ROOT
 from common._provenance import code_manifest, input_manifest
 
-if "snakemake" not in globals():
-    from common._stubs import snakemake
-
-configure_logging(snakemake)
 log = logging.getLogger(__name__)
 
 # Grid-scale li-ion is built at 1-4 h, so a solved battery charging or discharging
@@ -168,6 +164,7 @@ def main() -> None:
     frame, aligns the price series, merges base+overlay assumptions, then builds,
     optimises (HiGHS), and writes the network for the run's one route.
     """
+    configure_logging(snakemake)
     scenario = snakemake.wildcards.scenario
     run      = f"{scenario}/{snakemake.wildcards.run}"
     out_path = Path(snakemake.output.network)

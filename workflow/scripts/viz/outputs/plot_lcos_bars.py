@@ -14,9 +14,6 @@ from pathlib import Path
 import pandas as pd
 import plotly.graph_objects as go
 
-if "snakemake" not in globals():
-    from common._stubs import snakemake
-
 from common._logging import configure_logging
 from common._report_schema import read_report
 from scripts.viz._run_display import run_labels

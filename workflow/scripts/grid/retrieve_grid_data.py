@@ -17,9 +17,6 @@ workflow uses — DEU's prices come from DE_LU.
 
 import logging
 
-if "snakemake" not in globals():
-    from common._stubs import snakemake
-
 from common._logging import configure_logging
 from scripts.grid import _canada
 from scripts.grid import _entsoe

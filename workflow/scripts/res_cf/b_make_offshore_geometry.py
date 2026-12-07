@@ -10,8 +10,6 @@ Output: resources/shapes/{area}_offshore_geo.parquet — one row, (region, geome
 from pathlib import Path
 import geopandas as gpd
 
-if "snakemake" not in globals():
-    from common._stubs import snakemake
 import logging
 from common._logging import configure_logging
 configure_logging(snakemake)

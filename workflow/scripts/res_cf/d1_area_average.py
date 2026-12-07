@@ -7,9 +7,6 @@ from scipy.sparse import diags
 import logging
 from scripts.res_cf._helpers_res_cf import cos_lat_weights, eligibility_matrix
 
-if "snakemake" not in globals():
-    from common._stubs import snakemake
-
 from common._logging import configure_logging
 
 configure_logging(snakemake)
