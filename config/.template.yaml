@@ -2,8 +2,9 @@
 #   python -m common.generate_inputs [WORKBOOK]
 # writes config/generated/assumptions.yaml from it, with each value the input
 # workbook (data/assumptions/Assumptions_yaml_inputs.xlsx) holds replaced by the
-# workbook's, in EUR. The keys the workbook does not hold (the backstop values)
-# are copied over as they stand.
+# workbook's, in EUR, and each value workflow/common/_workbook_translation.py
+# sets for every workbook scenario replaced by that. The rest (the backstop
+# values) are copied over as they stand.
 #
 # Names: hyphens where a name is a Snakemake id (a route, tech, site variant or
 # area) or a part the code builds such ids from, so a route's ironmaking section
@@ -29,10 +30,11 @@ finance:
 # the `route` column of its scenario table. The implemented route ids live in
 # workflow/scripts/solve/build_network.py.
 
-plant:
-  # Demand anchor: a flat t/h load on the steel bus
-  # (supply-side model; steel demand itself is not flexible).
-  steel_mt_per_year: 1.0
+steel:
+  # The imposed final demand: a flat t/h load on the steel bus (supply-side
+  # model; steel demand itself is not flexible). Every cost scales linearly with
+  # it, so it sets the absolute sizes and leaves the cost per tonne unchanged.
+  final_demand_mt_per_year: 2.0
 
 # The register's global IRENA 2025 figures. One set for every geography, as with
 # the other cross-country inputs in this file.
@@ -64,15 +66,35 @@ electrolyser:
 battery:
   # Duration is not set here: energy and power capacity are priced separately
   # and sized separately, so the optimiser picks the hours. capex_eur_per_mw
-  # buys one bidirectional inverter, charging and discharging at that rating.
+  # buys one bidirectional inverter, charging and discharging at that rating,
+  # and the two directions share it hour by hour.
+  # The capex is the workbook's global rows, an initial turnkey price; about
+  # 124 €/kWh for 4 h, as https://ember-energy.org/latest-insights/how-cheap-is-battery-storage/
+  # gives ~$125/kWh all-in for 4 h systems outside China and the US.
   capex_eur_per_mw: 138_433   # power capacity cost
   capex_eur_per_mwh: 89_684   # energy capacity cost
-  # Fixed O&M per unit of each capacity per year, eyeballed at 2.5 % of its capex
-  # until the workbook gives a value.
-  fom_eur_per_mw_per_year: 3_461
-  fom_eur_per_mwh_per_year: 2_242
+  # Fixed O&M per unit of each capacity per year: maintenance only, 2 % of its
+  # capex, which leaves out augmentation (the capacity added back as the cells
+  # fade). https://ember-energy.org/latest-insights/how-cheap-is-battery-storage/
+  # The fade is priced by the two keys below instead, so it is not counted twice.
+  fom_eur_per_mw_per_year: 2_769
+  fom_eur_per_mwh_per_year: 1_794
+  # The standard design life, https://ember-energy.org/latest-insights/how-cheap-is-battery-storage/
   financing_period: 20
+  # https://docs.nlr.gov/docs/fy25osti/93281.pdf (NREL, 2025): 85 %.
   efficiency_roundtrip: 0.85
+  # The capacity the cells lose per full equivalent cycle, bought back at
+  # capex_eur_per_mwh, so the battery keeps its rating: a cost on every MWh
+  # discharged. LFP reaches 80 % after 6,000 cycles, 0.20 / 6000:
+  # https://doi.org/10.1016/j.apenergy.2023.121531 (Collath et al., 2023).
+  # Augmentation that costs less than the initial capex, cells alone or at future
+  # prices, would cost less per cycle.
+  cycle_fade_per_full_cycle: 3.3e-5
+  # The capacity lost with time alone, bought back the same way: a yearly cost
+  # on the energy capacity. LFP at 25 °C and half charge loses 3.694e-4 x
+  # sqrt(hours), 15.5 % over 20 years, 0.77 % a year on average:
+  # https://doi.org/10.1149/2.1181714jes (Schimpe et al., 2018).
+  calendar_fade_per_year: 0.008
 
 h2_buffer:
   # Tank with compressor. A salt cavern, at about 350 EUR/MWh, is the low-cost
@@ -152,7 +174,7 @@ eaf:
   # Shared by every route that melts iron. Capex is the same furnace whatever
   # arrives in it — a full EAF, including for moe-eaf: the cell pours iron, not
   # steel, and the refining, alloying and superheating still have to happen
-  # somewhere. Hannah's cheap-ladle case is that same furnace with the capex
+  # somewhere. A cheap-ladle case is that same furnace with the capex
   # written down by a scenario overlay, e.g.
   #   eaf: {capex_eur_per_t: 50, fom_eur_per_t_capacity_per_year: 1.5}
   # Per tonne of annual liquid steel, which is the basis an EAF is quoted on.
@@ -259,8 +281,10 @@ briquetting:
   # travel, which is why only the export routes build one. The press itself is
   # mechanical and cheap to run; what the route really pays for this step is
   # downstream, where the briquettes reach the furnace cold.
-  # Capex and fixed cost are an unsourced token, kept here rather than in the
-  # workbook: the press is cheap next to the chain's iron losses (`yield_t_per_t`).
+  # Capex and fixed cost are an unsourced token, effectively zero but not exactly,
+  # so the press's size carries a cost: the press is cheap next to the chain's
+  # iron losses (`yield_t_per_t`). The workbook's scenarios get the same values
+  # from the translation.
   capex_eur_per_t: 1
   fom_eur_per_t_capacity_per_year: 0.03       # ≈3 % of capex
   financing_period: 20
@@ -287,14 +311,13 @@ steel_store:
   # represent periodic (not hour-by-hour) demand: production flexes to build
   # stock while the flat steel load draws it down, so the plant decouples
   # hourly production from steady delivery by carrying inventory — the demand
-  # itself stays fixed. Capped to a realistic inventory horizon (`max_weeks`)
-  # so the flexibility can't degenerate into whole-year arbitrage. Covered
-  # yard + handling for solid product (slabs/billets), a bit above the iron
-  # stockpile. The cost sizes the store; the cap is a guard that has not bound
-  # in the runs so far, whose largest store held about 500 h of flat production.
+  # itself stays fixed. Covered yard + handling for solid product
+  # (slabs/billets), a bit above the iron stockpile. The cost sizes the store,
+  # not the cap: `max_weeks` sits above a year of flat production only to keep
+  # the store's size bounded, and a store that reaches it means the cap is wrong.
   capex_eur_per_t: 30
   financing_period: 25
-  max_weeks: 8   # inventory cap = 8 weeks of flat production
+  max_weeks: 104   # inventory cap = two years of flat production
 
 grid:
   # Grid connection charges for the grid_import generator: the connection is
@@ -354,14 +377,6 @@ transport:
     ONT: { ESP: { rail: 550, sea: 5_900 } }      # Hamilton -> Montreal -> Spain
     # The demo's Victoria ships to its made-up Spain as Australia ships to Spain.
     DEMO: { ES_SYN: { sea: 17_965 } }
-
-anchor:
-  # Anchor-colocation scenarios only (the `anchor-colo-n*` CF variants). The
-  # anchor cell is the plant site, and every site is an extendable generator, so
-  # without a floor the optimiser may build nothing there — leaving the anchor as
-  # the thing that shortlisted the candidates rather than a place anything
-  # stands. 0 leaves that freedom, which is what every run before this had.
-  min_capacity_mw: 0
 
 transmission:
   # HVDC link connecting a candidate RES site to the electrolyser/demand site.

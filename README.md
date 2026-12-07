@@ -83,11 +83,8 @@ lcox-steel/
 │   │   │   ├── d1_area_average.py             # area-average hourly CF per tech
 │   │   │   ├── d2_bestsite_p95.py             # best-site P95 + anchored RES-mix CF
 │   │   │   ├── d3_anchor_colo.py              # anchor co-located CF
-│   │   │   ├── d4_tilt_mix.py                 # orientation-resolved solar CF sweep
-│   │   │   ├── d5_multi.py                    # per-cell candidate grid (multi-site siting)
 │   │   │   ├── spot_check_cutout.py           # standalone cutout inspection (NOT in the DAG)
 │   │   │   ├── _helpers_res_cf.py             # shared helpers for the CF scripts
-│   │   │   ├── reference/                     # Hannah's original scripts, verbatim (for side-by-side diffs)
 │   │   │   └── README.md                      # author's notes on the CF methodology (WIP)
 │   │   ├── solve/                  # PyPSA investment model
 │   │   │   ├── build_network.py    # network construction (pure, importable)
@@ -96,11 +93,8 @@ lcox-steel/
 │   │   └── viz/                    # reporting + Plotly figures
 │   │       ├── compile_report.py   # post-solve cost accounting → one run's report
 │   │       ├── pick_best_run.py    # copies the run that stands for a scenario up into it
-│   │       ├── outputs/            # result plots: capacity bars, LCOS breakdown, per-site capacity
-│   │       ├── diagnostics/        # checks: CF heatmap, siting map, DE price vs residual demand
-│   │       ├── dashboard/          # HTML dashboard builders + cost taxonomy
-│   │       │   ├── templates/      # the pages' HTML templates
-│   │       │   └── hub_pages/      # static hub pages (network schematic, workflow DAG)
+│   │       ├── outputs/            # result plots: capacity bars, LCOS breakdown
+│   │       ├── diagnostics/        # checks: CF heatmap
 │   │       ├── _run_display.py     # run labels, shared by the plots
 │   │       └── style.py            # FCA Plotly template + colormap
 │   └── common/                     # shared, cross-pipeline Python
@@ -110,8 +104,7 @@ lcox-steel/
 │       ├── _provenance.py          # content digests of a solve's inputs (inputs_hash)
 │       ├── _constants.py           # physical constants (e.g. H2 LHV)
 │       ├── _logging.py             # configure_logging + tqdm progress wrapper
-│       ├── _paths.py               # repo-relative path roots
-│       └── _stubs.py               # snakemake object stub for linters/IDEs
+│       └── _paths.py               # repo-relative path roots
 ├── config/
 │   ├── config.yaml                 # pipeline knobs, the inputs to run, area registry
 │   ├── demo.yaml                   # runs the template instead: `--configfile config/demo.yaml`
@@ -132,7 +125,8 @@ lcox-steel/
 ├── results/                        # PyPSA networks (.nc), report CSVs, plots
 ├── environment.yaml                # conda environment (lcox-steel)
 ├── pyproject.toml                  # declares workflow/ as the installable package (see Setup)
-└── CLAUDE.md                       # project conventions (logging, Snakefile style)
+├── __builtins__.pyi                # tells Pyright/Pylance about the `snakemake` object scripts receive
+└── CLAUDE.md                       # Snakefile/.smk style rules
 ```
 
 Run Snakemake from the repo root — it auto-discovers `workflow/Snakefile`.
@@ -161,9 +155,12 @@ a Chrome already in `/Applications` works as well. HTML outputs need nothing.
 The code under `workflow/` is an installable package (`pyproject.toml`), with
 two top-level packages: `common` and `scripts`. Every module imports the others
 through them (`from common._paths import DATA`,
-`from scripts.grid._helpers_grid import iso`), in Snakemake scripts, tests and
-standalone runs alike. The dependencies are the conda environment's, so the
-package itself is installed with `--no-deps`.
+`from scripts.grid._helpers_grid import iso`), in Snakemake scripts and tests
+alike, never by a sibling module's bare name or through a `sys.path` insert.
+Nothing puts `workflow/` on `sys.path`, so a checkout that is not installed
+fails everywhere with `ModuleNotFoundError: No module named 'common'`. The
+dependencies are the conda environment's, so the package itself is installed
+with `--no-deps`.
 
 An editable install points at one checkout. **With a single checkout**, install
 it straight into the environment:
@@ -187,7 +184,8 @@ source .venv/bin/activate     # in each new shell, after conda activate
 Inside such a venv, run Snakemake and pytest through the venv's Python:
 `python -m snakemake …` and `python -m pytest`. The bare `snakemake` command
 belongs to the conda environment and would run outside the venv. With the
-single-checkout install, `snakemake` works as it is.
+single-checkout install, `snakemake` works as it is. To see which checkout an
+environment imports, run `python -c "import common; print(common.__file__)"`.
 
 ### 3. External data files
 
@@ -374,7 +372,7 @@ Name scenarios with **dashes** between words (`VIC-2025-solar-ewin`,
 `DE-2023-grid-p95`), not underscores. The underscore is the field separator in
 the names these compose into (a run's folder is `<scenario>_<run>`), so reserving
 it keeps the boundaries legible at a glance. Route, tech and variant follow the
-same rule (`moe-eaf`, `wind-onshore`, `area-average`, `tilt-mix-n7`).
+same rule (`moe-eaf`, `wind-onshore`, `area-average`, `anchor-colo-n3`).
 
 The **`area`** column is the exception — it keeps underscores, because official
 market-zone codes use them (`DE_LU`). The registry is the top-level `areas:`
@@ -446,6 +444,32 @@ not read. In both copies, three unfilled rows carry the model's names:
 `grid.connection_financing_period`, `transmission.financing_period` and
 `transmission.capex_eur_per_mw_per_km`.
 
+The workbook it reads also takes the values that come from Steel IQ from
+v3.0.0 (Systemiq, `master_input_v3.0.0.xlsx`) where the workbook as received
+has v1.2/v1.3's. The previous version, with v1.2/v1.3's values and otherwise
+the same, is kept beside it as
+`Assumptions_yaml_inputs_steel_iq_v1.2-v1.3.xlsx`, which the generator does
+not read:
+
+| Row | v1.2/v1.3 | v3.0.0 |
+|---|---|---|
+| `dri.capex_eur_per_t` | 581.28 | 781.10 (× 860/640 USD) |
+| `eaf.capex_eur_per_t` | 372.38 | 499.54 (× 550/410) |
+| `moe.capex_eur_per_t` | 1453.20 | 1934.58 (× 2130/1600) |
+| `ewin.capex_eur_per_t` | 726.60 | 962.75 (× 1060/800) |
+| `eaf_dri.iron_t_per_t_steel` | 1.17 | 1.15 (1.1511) |
+| `finance.other.eu_wacc` / `noneu_wacc` | 0.071 / 0.111 | 0.075 / 0.122 |
+| `finance.res.eu_wacc` / `noneu_wacc` | 0.035 / 0.077 | 0.067 / 0.114 |
+
+The capex rows keep the workbook's own USD-to-EUR conversion. The WACC rows are,
+as in the received workbook, unweighted means of Steel IQ's country values over
+the 27 EU and the 221 other countries; v3.0.0 gives a WACC per technology, and
+its DRI row stands in for "other". The rows Steel IQ v3.0.0 leaves unchanged
+(fixed O&M, the energy use of the shaft, EAF and MOE, the 1.04 iron per t steel
+of MOE and EWIN, which already is v3.0.0's) and the rows taken from elsewhere
+(H2 per t DRI, EWIN electricity, ore and gas prices) are as received. The
+generator does not read the `finance.res` rows yet (`UNREAD_ROWS`).
+
 ### The demo
 
 The template's five scenarios, `demo-h2-dri-eaf`, `demo-moe-eaf`, their
@@ -490,7 +514,7 @@ runs and says which one was picked. A scenario with one run has one entry, so
 |------|-------|
 | `config/config.yaml` | Pipeline knobs: `logging`, `inputs` (the base assumptions and scenario table to run), `entsoe` (data types), `nem` (`eur_per_aud` FX), `report` (`best_run_by`), `res_cf` (turbines, CF flags, cutout settings), `areas` (the area registry). |
 | `config/demo.yaml` | Runs the template instead: `snakemake --configfile config/demo.yaml`. |
-| `config/.template.yaml` | A complete assumptions file, every key the model reads: the demo runs on it as it stands, and `python -m common.generate_inputs [WORKBOOK]` writes `config/generated/assumptions.yaml` from it, replacing each value the input workbook, `data/assumptions/Assumptions_yaml_inputs.xlsx`, holds with the workbook's (in EUR); the rest are backstop values, copied over as they stand. |
+| `config/.template.yaml` | A complete assumptions file, every key the model reads: the demo runs on it as it stands, and `python -m common.generate_inputs [WORKBOOK]` writes `config/generated/assumptions.yaml` from it, replacing each value the input workbook, `data/assumptions/Assumptions_yaml_inputs.xlsx`, holds with the workbook's (in EUR) and each value `_workbook_translation.py` sets for every workbook scenario with that; the rest are backstop values, copied over as they stand. |
 | `config/generated/assumptions.yaml` | Generated from the input workbook and `config/.template.yaml`; edit those instead. Base techno-economics: CAPEX/OPEX, financing periods, the WACC (`finance.origin_wacc` for everything up to the iron, `finance.destination_wacc` for an export route's EAF, steel store and the furnace's grid connection), electrolyser efficiency, plant sizing, the steel process steps (`h2-dri`, `ng-dri`, `eaf`, `moe`, `ewin`, `briquetting`, `iron_store`), natural-gas price/CO2 (`natural_gas`), grid connection charges, and what freight costs (`transport`), with the legs from each origin country to each destination in `transport.distance_km` — a run looks up its own, a market zone shipping as its country, and a pair not listed stops the run. Also the emission factors the report levelises (`emissions`) — accounting only, never priced into a solve. Numbers only — the route is chosen by the scenario table, never here. Loaded by `solve_network` as an **input file**, not a global `configfile:`. Tech keys (`res.wind-onshore`, `res.solar`, …) match the scenario table's `tech`. |
 | `config/overlays/{scenario}.yaml` | *Optional* per-scenario overlay, deep-merged onto the base so it carries only the keys it moves. **File presence is the toggle**: the `optional()` shim resolves it at job-evaluation time, and a scenario without one runs on the base as it stands. It never selects a route. The generator writes and removes its own (marked `# GENERATED`); the rest are kept by hand. |
 | `config/generated/scenarios.csv`, `config/.template.csv` | The scenario tables: one row per input series of a run. Columns: `scenario, run, route, tech, variant, area, start_date, end_date`. A run's rows name the origin's series first; its first area is its origin and its second its destination, and a third is an error. Route and dates are the same on every row of a run. `#` lines are comments. |
@@ -549,11 +573,6 @@ weekly PLD and is otherwise unvalidated. Raw CMO is kept as `cmo_brl` in the
 **Capacity factors** (`resources/timeseries/{area}_{tech}_area-average_{start}_{end}.parquet`):
 hourly parquet, `DatetimeIndex` named `time`, one column whose name *is* the tech
 key (`solar`, `wind-onshore`, …) with values in [0, 1].
-
-**Solar tilt-mix** (`resources/timeseries/{area}_solar_tilt-mix-n{N}_{start}_{end}.parquet`):
-same index, **multiple columns** — one per orientation in the sweep (`solar_az0`,
-`solar_az30`, …). `solve_network` concatenates columns from all CF inputs into one
-multi-tech frame.
 
 **Results**: each run's folder, `results/{scenario}/.runs/{scenario}_{run}/`,
 holds the full solved PyPSA network (`outputs/{scenario}_{run}.nc`), its report
@@ -632,7 +651,8 @@ parts below it share the same denominator, so they add up to
 
 `lcoe_storage_eur_per_mwh_discharged` is the battery's own cost per MWh it
 delivered, the companion to its system share `lcoe_storage_eur_per_mwh`. It
-divides a) the battery's yearly cost, energy capacity and inverter together, by
+divides a) the battery's yearly cost, energy capacity and inverter together,
+with its upkeep and the fade bought back, by
 b) the electricity it gave back to the plant in a year after the discharge
 loss, which the report also gives as `battery_discharged_gwh`. It does not
 contain c) the cost of the power that charged it, because that power is already
@@ -692,11 +712,11 @@ origin. The denominator is the tonnes of iron the ironmaking step produced
 over the year (`iron_produced_mt`): what leaves the shaft or the cells, on
 every route, including those that go on to briquette it. The rows below it cut
 the same total as the steel's electricity is cut, renewables by technology
-into capex and fixed O&M, the battery into power and energy capex, the grid
-into connection capex, capacity fee, market purchases and volumetric fee, and
-transmission, with subtotals beside their parts; they all end in
-`_eur_per_t_iron`. `cost_electricity_battery_fom_eur_per_t_iron` is blank until
-the battery's fixed O&M reaches the model. Beside them,
+into capex and fixed O&M, the battery into power and energy capex, fixed O&M
+and the capacity bought back as its cells fade (with time, and with each MWh
+cycled), the grid into connection capex, capacity fee, market purchases and
+volumetric fee, and transmission, with subtotals beside their parts; they all
+end in `_eur_per_t_iron`. Beside them,
 `cost_electricity_briquetting_eur_per_t_iron` is the press's own electricity per
 tonne of DRI it pressed; it is not part of the iron's total and is never added
 to it. Converted to per tonne of steel by the iron per tonne of steel, and
@@ -1020,7 +1040,7 @@ are not declared in advance and follow the fixed ones.
 
 **Reading one back**: `common._report_schema.read_report(path)` returns a frame
 of one row per run with the numbers as numbers. It is the only thing that undoes
-the layout — every dashboard, taxonomy and plot goes through it — so how the file
+the layout — every plot and every reader goes through it — so how the file
 is written stays that module's business alone.
 
 ### Tying a result to its inputs
@@ -1197,6 +1217,5 @@ unchanged — per-rule files still land under `logs/{rule}/`.
 
 ## Conventions & roadmap
 
-Project conventions (logging style, Snakefile/`.smk` rules, the two script
-patterns) live in `CLAUDE.md`. Planned work and known issues are tracked in the
-GitHub issues.
+The Snakefile/`.smk` style rules live in `CLAUDE.md`. Planned work and known
+issues are tracked in the GitHub issues.

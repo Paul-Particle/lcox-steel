@@ -18,7 +18,7 @@ and was retired in favour of this anchor-based scenario type.)
 
 Method
 ------
-- Anchor cell: fixed P95 cell for the anchor tech (reused from 07)
+- Anchor cell: fixed P95 cell for the anchor tech, picked as d2_bestsite_p95 picks it
 - Candidate cells (other 2 techs): cells within max_radius_km of the anchor
   (checked first, cheaply) that are also valid (inside geometry, real CF
   data). Scored pairwise (anchor vs candidate) by:
@@ -50,9 +50,9 @@ consumed by solve_network (same as 03c's multi-n* outputs):
     to enter multi-site mode with the anchor cell as the plant/demand bus
     (the anchor cell IS the plant site, so no separate demand site is derived).
   - `anchor_colocation`: JSON with per-candidate diagnostics (score,
-    coincidence, correlation, dist_km), candidate counts, the run's config
-    and a timestamp — the traceability data that used to be repeated
-    row-wise as table columns.
+    coincidence, correlation, dist_km), candidate counts and the run's
+    config — the traceability data that used to be repeated row-wise as
+    table columns.
 """
 
 from pathlib import Path
@@ -65,70 +65,23 @@ import xarray as xr
 import atlite
 import pyarrow as pa
 import pyarrow.parquet as pq
-
-if "snakemake" not in globals():
-    from common._stubs import snakemake
+from snakemake.script import Snakemake
 
 from common._logging import configure_logging
-from common._paths import CUTOUTS, SHAPES_RES, TIMESERIES
 from scripts.res_cf._helpers_res_cf import (
+    build_cf_year,
     eligibility_mask_2d,
     eligibility_weights,
-    haversine_distance_km,
-    load_res_cf_cfg,
-    mask_cells_inside,
-    pick_p95_cell,
-)
-from scripts.res_cf import d2_bestsite_p95
-from scripts.res_cf.d2_bestsite_p95 import (
-    build_cf_year,
     extract_cell_timeseries,
     geometry_for_tech,
     get_cell_coords,
+    haversine_distance_km,
+    mask_cells_inside,
+    pick_p95_cell,
+    read_conversion_settings_from_rule_params,
 )
 
-configure_logging(snakemake)
 log = logging.getLogger(__name__)
-
-# Standalone defaults (res_cf hardcoded-default pattern)
-_AREA = "DE_LU"
-_REGION = "DE"   # region tag stored in the geo parquet
-_ANCHOR_TECH = "wind-onshore"   # hyphenated, as in the tech wildcard
-_START_DATE = "20230101"
-_END_DATE = "20231231"
-_CUTOUT_PATH = CUTOUTS / "de_20230101_20231231.nc"
-_REGIONS_PATH = SHAPES_RES / "de_geo.parquet"
-_OFFSHORE_REGIONS_PATH = SHAPES_RES / "de_offshore_geo.parquet"
-_ANCHOR_CFG = load_res_cf_cfg().get("anchor_colocation", {})
-_MIN_LAND_FRACTION = float(load_res_cf_cfg().get("min_land_fraction", 0.0))
-_ELIGIBILITY_SOURCE = load_res_cf_cfg().get("eligibility_source", "indicatormatrix")
-_N_CANDIDATES = int(_ANCHOR_CFG.get("n_candidates", 3))
-_OUT = TIMESERIES / f"{_AREA}_{_ANCHOR_TECH}_anchor-colo-n{_N_CANDIDATES}_{_START_DATE}_{_END_DATE}.parquet"
-
-if "snakemake" in globals() and hasattr(snakemake, "wildcards"):
-    _AREA = snakemake.wildcards.area
-    _REGION = snakemake.params.region
-    _ANCHOR_TECH = snakemake.wildcards.tech
-    _START_DATE = snakemake.wildcards.start_date
-    _END_DATE = snakemake.wildcards.end_date
-    _CUTOUT_PATH = Path(snakemake.input.cutout)
-    _REGIONS_PATH = Path(snakemake.input.regions)
-    _OFFSHORE_REGIONS_PATH = Path(snakemake.input.offshore_regions)
-    _ANCHOR_CFG = snakemake.params.anchor_colocation
-    _MIN_LAND_FRACTION = float(snakemake.config["res_cf"].get("min_land_fraction", 0.0))
-    _ELIGIBILITY_SOURCE = snakemake.config["res_cf"].get("eligibility_source", "indicatormatrix")
-    # The variant wildcard (anchor-colo-n{N}) pins n_candidates per scenario;
-    # it overrides the config default so the filename always tells the truth.
-    _N_CANDIDATES = int(snakemake.wildcards.variant.rsplit("-n", 1)[1])
-    _OUT = Path(snakemake.output[0])
-
-d2_bestsite_p95.REGIONS_PATH = _REGIONS_PATH
-d2_bestsite_p95.OFFSHORE_REGIONS_PATH = _OFFSHORE_REGIONS_PATH
-
-MAX_RADIUS_KM         = float(_ANCHOR_CFG.get("max_radius_km", 100.0))
-COINCIDENCE_THRESHOLD = float(_ANCHOR_CFG.get("coincidence_threshold", 0.20))
-W_COINCIDENCE         = float(_ANCHOR_CFG.get("w_coincidence", 0.6))
-W_CORRELATION         = float(_ANCHOR_CFG.get("w_correlation", 0.4))
 
 TECHS = ["wind_onshore", "wind_offshore", "solar"]  # snake_case: 07's convention
 
@@ -217,12 +170,15 @@ def find_top_candidates(anchor_x: float, anchor_y: float, cf_year: xr.DataArray,
     return candidates[:n_candidates]
 
 
-def build_anchor_scenario(cutout_path: Path, _AREA: str, anchor_tech: str,
+def build_anchor_scenario(cutout_path: Path, regions_path: Path,
+                           offshore_regions_path: Path, region: str,
+                           anchor_tech: str, conversion_settings: dict,
                            max_radius_km: float, n_candidates: int,
                            threshold: float, w_coincidence: float,
                            w_correlation: float,
-                           min_land_fraction: float = 0.0,
-                           eligibility_source: str = "indicatormatrix") -> tuple[pd.Series, tuple[float, float], dict[str, list[dict]], dict[str, list[pd.Series]]]:
+                           min_land_fraction: float,
+                           eligibility_source: str,
+                           availability_settings: dict) -> tuple[pd.Series, tuple[float, float], dict[str, list[dict]], dict[str, list[pd.Series]]]:
     """Build one anchor's full co-located scenario: anchor series + anchor
     (x, y) + candidate lists + candidate series for the other two techs.
 
@@ -234,8 +190,8 @@ def build_anchor_scenario(cutout_path: Path, _AREA: str, anchor_tech: str,
     onshore anchor P95 selection and to onshore candidate cells; offshore is
     never thresholded (sited on sea by design).
     """
-    anchor_geom = geometry_for_tech(_AREA, anchor_tech)
-    anchor_cf_year = build_cf_year(cutout_path, anchor_tech)
+    anchor_geom = geometry_for_tech(regions_path, offshore_regions_path, region, anchor_tech)
+    anchor_cf_year = build_cf_year(cutout_path, anchor_tech, conversion_settings)
 
     co = atlite.Cutout(path=str(cutout_path))
     # Offshore keeps every cell it overlaps, whichever land source is configured.
@@ -244,6 +200,7 @@ def build_anchor_scenario(cutout_path: Path, _AREA: str, anchor_tech: str,
         co, anchor_geom,
         0.0 if anchor_offshore else min_land_fraction,
         "indicatormatrix" if anchor_offshore else eligibility_source,
+        availability_settings,
     )
 
     anchor_y_idx, anchor_x_idx = pick_p95_cell(anchor_cf_year.mean("time"), anchor_weights)
@@ -256,14 +213,15 @@ def build_anchor_scenario(cutout_path: Path, _AREA: str, anchor_tech: str,
     candidates_series = {}
 
     for tech in other_techs:
-        tech_cf_year = build_cf_year(cutout_path, tech)
-        tech_geom = geometry_for_tech(_AREA, tech)
+        tech_cf_year = build_cf_year(cutout_path, tech, conversion_settings)
+        tech_geom = geometry_for_tech(regions_path, offshore_regions_path, region, tech)
 
         tech_offshore = tech == "wind_offshore"
         eligible = eligibility_mask_2d(
             co, tech_geom,
             0.0 if tech_offshore else min_land_fraction,
             "indicatormatrix" if tech_offshore else eligibility_source,
+            availability_settings,
         )
 
         found = find_top_candidates(
@@ -275,7 +233,7 @@ def build_anchor_scenario(cutout_path: Path, _AREA: str, anchor_tech: str,
 
         if not found:
             log.warning(
-                f"{_AREA}: no valid {tech} cell within "
+                f"{region}: no valid {tech} cell within "
                 f"{max_radius_km:.0f} km of the {anchor_tech} anchor — "
                 "tech omitted from output"
             )
@@ -352,7 +310,6 @@ def assemble_output(anchor_tech: str, anchor_series: pd.Series,
             "w_coincidence": w_coincidence,
             "w_correlation": w_correlation,
         },
-        "run_timestamp_utc": pd.Timestamp.now("UTC").isoformat(),
     }
     return df, site_coords, anchor_meta
 
@@ -371,28 +328,45 @@ def write_parquet(df: pd.DataFrame, site_coords: dict, anchor_meta: dict,
     pq.write_table(table, str(out_path))
 
 
-def main() -> None:
-    anchor_tech = _ANCHOR_TECH.replace("-", "_")  # 07's functions use snake_case
+def main(snakemake: Snakemake) -> None:
+    configure_logging(snakemake)
+    area = snakemake.wildcards.area
+    anchor_tech_key = snakemake.wildcards.tech
+    anchor_tech = anchor_tech_key.replace("-", "_")  # the CF helpers use snake_case
     if anchor_tech not in TECHS:
-        raise ValueError(f"Unknown anchor tech: {_ANCHOR_TECH!r}")
+        raise ValueError(f"Unknown anchor tech: {anchor_tech_key!r}")
+    conversion_settings = read_conversion_settings_from_rule_params(snakemake.params)
+    anchor_config = snakemake.params.anchor_colocation
+    # The variant wildcard (anchor-colo-n{N}) pins n_candidates per scenario, so
+    # the filename always tells the truth.
+    n_candidates = int(snakemake.wildcards.variant.rsplit("-n", 1)[1])
+    max_radius_km = float(anchor_config.get("max_radius_km", 100.0))
+    coincidence_threshold = float(anchor_config.get("coincidence_threshold", 0.20))
+    w_coincidence = float(anchor_config.get("w_coincidence", 0.6))
+    w_correlation = float(anchor_config.get("w_correlation", 0.4))
+    out_path = Path(snakemake.output[0])
 
     anchor_series, anchor_xy, candidates_meta, candidates_series = build_anchor_scenario(
-        _CUTOUT_PATH, _REGION, anchor_tech,
-        MAX_RADIUS_KM, _N_CANDIDATES,
-        COINCIDENCE_THRESHOLD, W_COINCIDENCE, W_CORRELATION,
-        _MIN_LAND_FRACTION, _ELIGIBILITY_SOURCE,
+        Path(snakemake.input.cutout),
+        Path(snakemake.input.regions), Path(snakemake.input.offshore_regions),
+        snakemake.params.region, anchor_tech, conversion_settings,
+        max_radius_km, n_candidates,
+        coincidence_threshold, w_coincidence, w_correlation,
+        snakemake.params.min_land_fraction,
+        snakemake.params.eligibility_source,
+        snakemake.params.availability,
     )
 
     df, site_coords, anchor_meta = assemble_output(
         anchor_tech, anchor_series, anchor_xy, candidates_meta, candidates_series,
-        MAX_RADIUS_KM, _N_CANDIDATES,
-        COINCIDENCE_THRESHOLD, W_COINCIDENCE, W_CORRELATION,
+        max_radius_km, n_candidates,
+        coincidence_threshold, w_coincidence, w_correlation,
     )
 
     anchor_col = f"{_hyphen(anchor_tech)}@anchor"
-    write_parquet(df, site_coords, anchor_meta, anchor_col, _OUT)
+    write_parquet(df, site_coords, anchor_meta, anchor_col, out_path)
     log.info(
-        f"{_AREA}: wrote {_OUT.name} "
+        f"{area}: wrote {out_path.name} "
         f"({len(df)} rows, {len(df.columns)} site columns, "
         f"anchor={_hyphen(anchor_tech)} at "
         f"lat={anchor_xy[1]:.2f} lon={anchor_xy[0]:.2f})"
@@ -400,4 +374,4 @@ def main() -> None:
 
 
 if __name__ == "__main__":
-    main()
+    main(snakemake)

@@ -6,17 +6,19 @@ same structured output. Adapted from PyPSA-Eur's `_helpers.configure_logging`.
 Usage in a script
 -----------------
     import logging
+    from snakemake.script import Snakemake
     from common._logging import configure_logging, progress
 
-    if "snakemake" not in globals():
-        from common._stubs import snakemake
-
-    configure_logging(snakemake)
     log = logging.getLogger(__name__)
 
-    log.info(f"starting {area}")
-    for item in progress(items, desc="cells"):
-        ...
+    def main(snakemake: Snakemake) -> None:
+        configure_logging(snakemake)
+        log.info(f"starting {snakemake.wildcards.area}")
+        for item in progress(items, desc="cells"):
+            ...
+
+    if __name__ == "__main__":
+        main(snakemake)
 
 Behaviour
 ---------

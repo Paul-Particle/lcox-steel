@@ -19,11 +19,10 @@ from pathlib import Path
 import pandas as pd
 import plotly.graph_objects as go
 from plotly.subplots import make_subplots
-
-if "snakemake" not in globals():
-    from common._stubs import snakemake
+from snakemake.script import Snakemake
 
 from common._constants import HOURS_PER_YEAR
+
 from common._logging import configure_logging
 from common._report_schema import read_report
 from scripts.viz._run_display import run_labels
@@ -46,11 +45,7 @@ from scripts.viz.style import (
     very_dark_gray,
 )
 
-configure_logging(snakemake)
 log = logging.getLogger(__name__)
-
-_REPORT_PATH = Path(snakemake.input.report)
-_OUT = Path(snakemake.output[0])
 
 # Stacked sub-bar palettes, sampled from the FCA colormap.
 # Solar: high end of the colormap (golden/sand tones — close to sand_yellow).
@@ -317,12 +312,13 @@ def plot(plot_df: pd.DataFrame, out: Path, scenario_label: str) -> None:
     log.info(f"saved {' + '.join(saved)}")
 
 
-def main() -> None:
+def main(snakemake: Snakemake) -> None:
     """Load the scenario report and render its capacity bar chart."""
-    df = read_report(_REPORT_PATH)
+    configure_logging(snakemake)
+    df = read_report(Path(snakemake.input.report))
     scenario_label = ", ".join(dict.fromkeys(df["scenario"].astype(str)))
-    plot(build_plot_data(df), _OUT, scenario_label)
+    plot(build_plot_data(df), Path(snakemake.output[0]), scenario_label)
 
 
 if __name__ == "__main__":
-    main()
+    main(snakemake)

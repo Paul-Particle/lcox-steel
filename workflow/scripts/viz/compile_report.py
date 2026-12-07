@@ -15,8 +15,10 @@ import numpy as np
 import pandas as pd
 import pypsa
 import yaml
+from snakemake.script import Snakemake
 
 from common._constants import H2_LHV_KWH_PER_KG
+
 from common._logging import configure_logging
 from common._report_schema import (
     COST_GROUP_PARENT,
@@ -44,10 +46,6 @@ from scripts.solve._helpers_solve import (
     annuity_factor, deep_merge, find_transport_legs, mean_year_hours, read_run_inputs,
 )
 
-if "snakemake" not in globals():
-    from common._stubs import snakemake
-
-configure_logging(snakemake)
 log = logging.getLogger(__name__)
 
 # The grid carriers that store rather than generate, as both downloaders name
@@ -540,8 +538,10 @@ def _cost_breakdown(n: pypsa.Network) -> dict[str, float]:
     return {
         "res": float((gens.loc[res_idx, "capital_cost"] * gens.loc[res_idx, "p_nom_opt"]).sum()),
         # Energy on the store, power on the charger — the discharger carries no
-        # capex, since the pair shares one inverter rating (see solve_network).
-        "battery": store_capital("battery") + link_capital(["battery_charger"]),
+        # capex, since the pair shares one inverter rating (see solve_network) —
+        # and the wear of every MWh the discharger draws from the store.
+        "battery": (store_capital("battery") + link_capital(["battery_charger"])
+                    + link_marginal(["battery_discharger"])),
         # Generator marginal costs are zero except grid imports (energy price
         # + volumetric fee) and gas, which gets its own group below — so the
         # generic sum minus gas lands in the grid bucket.
@@ -730,9 +730,25 @@ def _leaf_breakdown(
         )
 
     # The inverter rating and the energy are two components the solve sized
-    # separately, so what each cost needs no assumption about duration.
-    leaves["battery_power_capex"] = link_capital("battery_charger")
-    leaves["battery_energy_capex"] = store_capital("battery")
+    # separately, so what each cost needs no assumption about duration. Each
+    # capital_cost is the annuity, the maintenance and, on the energy, the
+    # calendar fade bought back, divided on build_network's own quotes.
+    battery = assumptions["battery"]
+    battery_annuity = annuity_factor(origin_wacc, battery["financing_period"])
+    power_annual = link_capital("battery_charger")
+    power_capital_cost = battery_annuity * battery["capex_eur_per_mw"] + battery["fom_eur_per_mw_per_year"]
+    energy_annual = store_capital("battery")
+    energy_parts = {
+        "battery_energy_capex": battery_annuity * battery["capex_eur_per_mwh"],
+        "battery_fom": battery["fom_eur_per_mwh_per_year"],
+        "battery_calendar_fade": battery["calendar_fade_per_year"] * battery["capex_eur_per_mwh"],
+    }
+    energy_capital_cost = sum(energy_parts.values())
+    leaves["battery_power_capex"] = power_annual * battery_annuity * battery["capex_eur_per_mw"] / power_capital_cost
+    leaves["battery_fom"] = power_annual * battery["fom_eur_per_mw_per_year"] / power_capital_cost
+    for leaf, part in energy_parts.items():
+        leaves[leaf] += energy_annual * part / energy_capital_cost
+    leaves["battery_cycle_wear"] = link_marginal("battery_discharger")
 
     # The connection pays annuitised capex plus a yearly charge on the same built
     # MW; the imported energy pays the market price plus a flat charge on every
@@ -1631,13 +1647,14 @@ def input_variants(rows: pd.DataFrame, origin: str) -> dict:
     return {variant_field(row.tech): row.variant for row in own.itertuples()}
 
 
-def main() -> None:
+def main(snakemake: Snakemake) -> None:
     """Summarise one solved run into its report and the hidden diagnostic beside it.
 
     The run's rows in its scenario table name its origin, destination and route,
     and the variant each tech was solved with; the netCDF name carries none of
     them. One summary row via `extract_summary`, then the two files.
     """
+    configure_logging(snakemake)
     scenario_name = snakemake.wildcards.scenario
     run_name = snakemake.wildcards.run
     run_inputs = read_run_inputs(Path(snakemake.input.scenario_table), scenario_name,
@@ -1704,4 +1721,4 @@ def main() -> None:
 
 
 if __name__ == "__main__":
-    main()
+    main(snakemake)

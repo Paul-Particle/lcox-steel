@@ -227,7 +227,7 @@ res_cf:
   pv_orientation:        latitude_optimal
 
   # Wind CF computation flags — passed to atlite.Cutout.wind() in
-  # d1_area_average, d2_bestsite_p95 (and d3 through it), d5_multi.
+  # d1_area_average, d2_bestsite_p95 (and d3 through it).
   # smooth                  atlite's smoothed power curve. Its parameters are a fit
   #                         to Danish feed-in data (Andresen et al. 2015), so it acts
   #                         as one country's correction applied to every area; off.
@@ -250,7 +250,7 @@ res_cf:
   #                      cross-checked against indicatormatrix (agrees in 5/6 areas);
   #                      needs the ne_10m_land download (see README + the availability
   #                      block below). See cell_availability_fraction() in
-  #                      res_cf/_helpers.py and docs/land_eligibility_design.md.
+  #                      res_cf/_helpers_res_cf.py and docs/land_eligibility_design.md.
   eligibility_source: indicatormatrix
   min_land_fraction: 0.98
 
@@ -269,13 +269,6 @@ res_cf:
     land_shapes: data/shapes/ne_10m_land/ne_10m_land.zip
     crs: 6933
     res: 200
-
-  # Anchor co-location for best-site RES-mix profiles (d2_bestsite_p95).
-  # max_radius_km           search radius (km) for counterpart cells across techs
-  # quality_floor_fraction  keep candidates with CF >= this fraction of the best nearby cell
-  spatial_matching_res_mix:
-    max_radius_km: 100
-    quality_floor_fraction: 0.90
 
   #script 07b
   anchor_colocation:

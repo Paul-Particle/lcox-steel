@@ -29,7 +29,7 @@ CF weighting uses `cutout.indicatormatrix([geom])` — the **land-coverage fract
 of each cell against the Natural-Earth region polygon (EPSG:4326). Consumers:
 
 - `d1_area_average.py` — area-average CF (per_unit over the matrix).
-- `d2_bestsite_p95.py` — P95/best-site selection + resource summary.
+- `d2_bestsite_p95.py` — P95/best-site selection.
 - `d3_anchor_colo.py` — anchor P95 (reuses 07).
 - `03b` / `03c` — solar tilt-mix and candidate lattice (point-in-polygon mask).
 
@@ -142,7 +142,7 @@ Land–sea eligibility cutoff + a selectable finer-coastline source:
 
 No capacity-cap work here — that is #31, sketched in [Future work](#future-work--capacity-cap-31).
 
-## Open decisions (for Hannah / Peter)
+## Open decisions
 
 1. `min_land_fraction` default: **0.98** (reproduces the notebook cutoff). Lower it if
    you want to keep more partial-land cells.

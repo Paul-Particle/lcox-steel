@@ -31,35 +31,11 @@ from pathlib import Path
 
 import geopandas as gpd
 from shapely.geometry.base import BaseGeometry
-
-# ---- paths ----
-from common._paths import DATA, SHAPES_RES
-
-if "snakemake" not in globals():
-    from common._stubs import snakemake
+from snakemake.script import Snakemake
 
 from common._logging import configure_logging
 
-configure_logging(snakemake)
 log = logging.getLogger(__name__)
-
-# Standalone defaults
-NE_SHP = DATA / "shapes/ne_110m_admin_0_countries/ne_110m_admin_0_countries.zip"
-OUT_PARQUET = SHAPES_RES / "de_geo.parquet"
-_AREA = "DE_LU"
-_ISO3 = "DEU"
-_REGION = "DE"
-_MAINLAND_BBOX = None
-_ADMIN1_NAMES = None
-
-if "snakemake" in globals() and hasattr(snakemake, "wildcards"):
-    NE_SHP = Path(snakemake.input[0])
-    OUT_PARQUET = Path(snakemake.output[0])
-    _AREA = snakemake.wildcards.area
-    _ISO3 = snakemake.params.iso3
-    _REGION = snakemake.params.region
-    _MAINLAND_BBOX = snakemake.params.mainland_bbox
-    _ADMIN1_NAMES = snakemake.params.admin1_names
 
 
 def _one_country(world: gpd.GeoDataFrame, iso_a3: str) -> BaseGeometry:
@@ -92,38 +68,47 @@ def restrict_to_bbox(region_geom: BaseGeometry, bbox: list[float]) -> BaseGeomet
     return gpd.GeoSeries(mainland_parts, crs=4326).union_all()
 
 
-def main() -> None:
-    if not NE_SHP.exists():
+def main(snakemake: Snakemake) -> None:
+    configure_logging(snakemake)
+    natural_earth_shapefile = Path(snakemake.input[0])
+    output_parquet = Path(snakemake.output[0])
+    area = snakemake.wildcards.area
+    iso3 = snakemake.params.iso3
+    region_name = snakemake.params.region
+    mainland_bbox = snakemake.params.mainland_bbox
+    admin1_names = snakemake.params.admin1_names
+
+    if not natural_earth_shapefile.exists():
         raise FileNotFoundError(
-            f"Cannot find Natural Earth shapefile at: {NE_SHP}\n"
+            f"Cannot find Natural Earth shapefile at: {natural_earth_shapefile}\n"
             "Download it as README 'Setup → External data files' describes."
         )
 
-    OUT_PARQUET.parent.mkdir(parents=True, exist_ok=True)
+    output_parquet.parent.mkdir(parents=True, exist_ok=True)
 
-    shapes = gpd.read_file(str(NE_SHP)).to_crs(4326)
+    shapes = gpd.read_file(str(natural_earth_shapefile)).to_crs(4326)
 
-    if _ADMIN1_NAMES:
+    if admin1_names:
         # Names repeat across countries (Victoria, Distrito Federal), so select
         # within the country first.
         selected_units = shapes.loc[
-            (shapes["adm0_a3"] == _ISO3) & shapes["name"].isin(_ADMIN1_NAMES)
+            (shapes["adm0_a3"] == iso3) & shapes["name"].isin(admin1_names)
         ]
-        missing_names = sorted(set(_ADMIN1_NAMES) - set(selected_units["name"]))
+        missing_names = sorted(set(admin1_names) - set(selected_units["name"]))
         if missing_names:
-            raise ValueError(f"{_AREA}: no Admin 1 unit of {_ISO3} is named {missing_names}.")
+            raise ValueError(f"{area}: no Admin 1 unit of {iso3} is named {missing_names}.")
         geom = selected_units.geometry.union_all()
     else:
-        geom = _one_country(shapes, _ISO3)
+        geom = _one_country(shapes, iso3)
 
-    if _MAINLAND_BBOX is not None:
-        geom = restrict_to_bbox(geom, _MAINLAND_BBOX)
+    if mainland_bbox is not None:
+        geom = restrict_to_bbox(geom, mainland_bbox)
 
     #de_lu = geoms["DE"].union(geoms["LU"])
 
     region = gpd.GeoDataFrame(
         {
-            "region": [_REGION], 
+            "region": [region_name], 
             "geometry": [geom]
         }, 
         crs=4326
@@ -132,10 +117,10 @@ def main() -> None:
     # Fix occasional invalid geometries
     region["geometry"] = region["geometry"].buffer(0)
 
-    region.to_parquet(OUT_PARQUET)
-    log.info(f"wrote {OUT_PARQUET}")
-    log.info(f"({_AREA} → {_REGION})")
+    region.to_parquet(output_parquet)
+    log.info(f"wrote {output_parquet}")
+    log.info(f"({area} → {region_name})")
 
 
 if __name__ == "__main__":
-    main()
+    main(snakemake)
