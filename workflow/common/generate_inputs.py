@@ -1,12 +1,15 @@
 #!/usr/bin/env python3
 """Write the model's input files from the input workbook: config/generated/assumptions.yaml,
 config/generated/scenarios.csv and config/overlays/{scenario}.yaml for each scenario
-that differs from the base.
+that differs from the base. Each area's electricity charges, from its own workbook
+data/electricity_charges/{area}.xlsx, go into the overlays of the scenarios that
+draw electricity in that area.
 
-Run: python -m common.generate_inputs [WORKBOOK] [--include-template] [--verbose]
+Run: python -m common.generate_inputs [WORKBOOK] [--charges-dir DIR] [--include-template] [--verbose]
 """
 import argparse
 import copy
+import hashlib
 import json
 import logging
 import re
@@ -18,6 +21,7 @@ import numpy as np
 import pandas as pd
 import yaml
 
+from common import _tariff
 from common._paths import REPO_ROOT
 from common._workbook_translation import (ROWS_NOT_PROVIDED_YET, TEMPLATE_BACKSTOPPED_KEYS, UNREAD_ROWS,
                                           VALUES_OF_KEYS_NOT_REQUIRED_BY_THE_WORKBOOK_SCENARIO_CONFIGURATION,
@@ -35,6 +39,11 @@ SCENARIOS_PATH = GENERATED_DIR / "scenarios.csv"
 # written over or removed.
 OVERLAYS_DIR = CONFIG_DIR / "overlays"
 DEFAULT_WORKBOOK = REPO_ROOT / "data" / "assumptions" / "Assumptions_yaml_inputs.xlsx"
+# One workbook per area with charges of its own, named after the area (DEU.xlsx).
+DEFAULT_CHARGES_DIR = REPO_ROOT / "data" / "electricity_charges"
+# Which of the charges workbooks' consumers a scenario is charged as; an override
+# can name another one the workbooks price (DEU: standard).
+CONSUMER_PATH = "electricity_charges.consumer"
 INPUTS_SHEET = "assumptions_inputs"
 SCENARIOS_SHEET = "scenarios_clean"
 RELATIVE_CHANGE = re.compile(r"^([+-]\d+(?:\.\d+)?)%$")
@@ -140,6 +149,78 @@ def read_workbook_value(workbook_inputs: pd.DataFrame, path: str, workbook_row: 
     return float(value)
 
 
+class FlowSeq(list):
+    """A list written on one line: [1, 2, 3]."""
+
+
+class FlowMap(dict):
+    """A mapping written on one line: {period: P6, hour_from: 0, ...}."""
+
+
+class _Dumper(yaml.SafeDumper):
+    """safe_dump, with FlowSeq and FlowMap on one line and no anchors for shared objects."""
+
+    def ignore_aliases(self, data) -> bool:
+        return True
+
+
+_Dumper.add_representer(FlowSeq, lambda dumper, data: dumper.represent_sequence(
+    "tag:yaml.org,2002:seq", data, flow_style=True))
+_Dumper.add_representer(FlowMap, lambda dumper, data: dumper.represent_mapping(
+    "tag:yaml.org,2002:map", data.items(), flow_style=True))
+
+
+def dump(tree: dict) -> str:
+    return yaml.dump(tree, Dumper=_Dumper, sort_keys=False, allow_unicode=True, width=1000)
+
+
+def compact(node, in_list: bool = False):
+    """`node` with each list of plain values on one line, and each mapping in a list
+    that holds only plain values and such lists: a calendar's holidays, and each of
+    its rows, one line each instead of one per month and day type."""
+    is_plain = lambda value: not isinstance(value, (dict, list))
+    if isinstance(node, list):
+        return FlowSeq(node) if all(map(is_plain, node)) else [compact(item, in_list=True) for item in node]
+    if isinstance(node, dict):
+        flat = all(is_plain(value) or (isinstance(value, list) and all(map(is_plain, value)))
+                   for value in node.values())
+        compacted = {key: compact(value) for key, value in node.items()}
+        return FlowMap(compacted) if in_list and flat else compacted
+    return node
+
+
+def read_charges_workbooks(charges_dir: Path, areas: dict) -> dict[str, dict]:
+    """Each area's charges, by area, from the workbooks in `charges_dir`, as
+    `_tariff.build_charges` reads them, with every consumer the workbook prices.
+
+    Each carries its workbook's path, relative to the repository, and the
+    workbook's SHA-256, by which the solve tells a workbook edited since from
+    the one its overlay was written from.
+    """
+    charges = {}
+    for path in sorted(charges_dir.glob("*.xlsx")):
+        if path.name.startswith("~$"):  # the lock file of a workbook open in Excel
+            continue
+        area = path.stem
+        if area not in areas:
+            raise ValueError(f"{path}: {area!r} is not an area of config.yaml's `areas`")
+        block = _tariff.build_charges(path, area)
+        source = path.resolve()
+        source = source.relative_to(REPO_ROOT) if source.is_relative_to(REPO_ROOT) else source
+        charges[area] = {"area": area, "source": source.as_posix(),
+                         "workbook_sha256": hashlib.sha256(path.read_bytes()).hexdigest(),
+                         **{key: value for key, value in block.items() if key not in ("area", "source")}}
+    return charges
+
+
+def charges_for_consumer(charges: dict, consumer: str) -> dict:
+    """One area's charges with only `consumer`'s, as a scenario's overlay holds them."""
+    if consumer not in charges["consumers"]:
+        raise ValueError(f"{charges['source']} has no charges for consumer {consumer!r} "
+                         f"(it has {sorted(charges['consumers'])})")
+    return compact({**charges, "consumers": {consumer: charges["consumers"][consumer]}})
+
+
 def read_overrides(cell) -> dict:
     """The row's JSON overrides, after undoing Excel's curly quotes."""
     text = "" if pd.isna(cell) else str(cell).replace("“", '"').replace("”", '"').strip()
@@ -148,16 +229,23 @@ def read_overrides(cell) -> dict:
 
 
 def build_scenarios(scenario_rows: pd.DataFrame, named_inputs: dict, assumptions: dict, areas: dict,
-                    default_partner_cells: int) -> tuple[pd.DataFrame, dict[str, dict]]:
+                    default_partner_cells: int, charges: dict | None = None) -> tuple[pd.DataFrame, dict[str, dict]]:
     """The scenario table, one row per input series of a run, and each scenario's overlay.
 
     A scenario is one workbook row, and the tables above say what the words in its
     columns mean. It has one run, or one per market zone when it draws on the grid of
     an area that trades through zones. Its overlay holds the values of its locations'
-    regions, then its overrides. `named_inputs` holds the workbook values a key can
+    regions, then its overrides, then the electricity charges of each area its runs
+    draw electricity in that has a charges workbook (`charges`, by area), as the
+    consumer it is charged as. `named_inputs` holds the workbook values a key can
     take by name: per sensitivity level and per region. A mix that names no
     res_partner_cells takes `default_partner_cells`.
     """
+    charges = charges or {}
+    # Each area's charges as one consumer pays them, built once for all the scenarios charged so.
+    charged_as = {}
+    charged = lambda area, consumer: charged_as.setdefault(
+        (area, consumer), charges_for_consumer(charges[area], consumer))
     base_values = flatten(assumptions)
     duplicated_ids = scenario_rows["scenario_id"].duplicated(keep=False)
     row_ranges = lambda numbers: ", ".join(
@@ -272,6 +360,16 @@ def build_scenarios(scenario_rows: pd.DataFrame, named_inputs: dict, assumptions
         if row.site_variant == "national-average" and run_areas != [origin]:
             flag("national-average on the grid of an area that runs per zone")
             continue
+        # Every area the runs draw electricity in, its grid's or its renewables', is
+        # charged on its own tariff where it has a workbook; any other at the
+        # assumptions' proxy `grid` fees.
+        consumer = settings.get(CONSUMER_PATH, base_values.get(CONSUMER_PATH))
+        try:
+            for area in sorted({origin, *run_areas, destination} & set(charges)):
+                settings[f"electricity_charges.areas.{area}"] = charged(area, consumer)
+        except ValueError as error:
+            flag(str(error))
+            continue
         settings_by_scenario[row.scenario_id] = settings
         # A run is named after its origin, an import's after its destination too.
         # The origin's series first, then the destination's: the solve reads the
@@ -307,6 +405,8 @@ def write_if_changed(path: Path, text: str) -> bool:
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("workbook", nargs="?", type=Path, default=DEFAULT_WORKBOOK)
+    parser.add_argument("--charges-dir", type=Path, default=DEFAULT_CHARGES_DIR,
+                        help="the folder of the areas' electricity-charges workbooks, one {area}.xlsx each")
     parser.add_argument("--include-template", action="store_true",
                         help=f"also run the scenarios of {TEMPLATE_SCENARIOS_PATH.name}")
     parser.add_argument("--verbose", "-v", action="store_true", help="also list the workbook rows not read, and why")
@@ -368,8 +468,12 @@ def main() -> None:
     assumptions = copy.deepcopy(template)
     for path, value in base_values.items():
         set_nested(assumptions, path, value)
-    scenarios, overlays = build_scenarios(scenario_rows, named_sensitivity_inputs | named_regional_inputs,
-                                          assumptions, areas, default_partner_cells)
+    charges = read_charges_workbooks(arguments.charges_dir, areas)
+    # An override may charge a scenario as any consumer a charges workbook prices.
+    named_consumers = {CONSUMER_PATH: {consumer: consumer for block in charges.values()
+                                       for consumer in block["consumers"]}}
+    scenarios, overlays = build_scenarios(scenario_rows, named_sensitivity_inputs | named_regional_inputs | named_consumers,
+                                          assumptions, areas, default_partner_cells, charges)
     # Template key -> how many scenarios run on its value, as neither the workbook nor their overlay sets it.
     flat_overlays = [flatten(overlay) for overlay in overlays.values()]
     backstop_counts = {path: sum(path not in overlay for overlay in flat_overlays)
@@ -404,7 +508,6 @@ def main() -> None:
                          f"rename the scenario or the file")
 
     GENERATED_DIR.mkdir(exist_ok=True)
-    dump = lambda tree: yaml.safe_dump(tree, sort_keys=False, allow_unicode=True, width=1000)
     changed = [ASSUMPTIONS_PATH.name] * write_if_changed(ASSUMPTIONS_PATH, f"# {GENERATED_NOTE}\n\n" + dump(assumptions))
     changed += [SCENARIOS_PATH.name] * write_if_changed(SCENARIOS_PATH, f"# {GENERATED_NOTE}\n" + scenarios.to_csv(index=False))
     # A scenario that moves nothing gets no overlay: no file means the base as it stands.
@@ -418,7 +521,8 @@ def main() -> None:
 
     log.info(f"{len(workbook_values)} values from {arguments.workbook.name}, "
              f"{len(VALUES_OF_KEYS_NOT_REQUIRED_BY_THE_WORKBOOK_SCENARIO_CONFIGURATION)} set by the translation, {len(backstop_counts)} backstop "
-             f"values from {TEMPLATE_PATH.name}; {scenarios['scenario'].nunique()} scenarios, "
+             f"values from {TEMPLATE_PATH.name}; electricity charges of {sorted(charges)} "
+             f"from {arguments.charges_dir}; {scenarios['scenario'].nunique()} scenarios, "
              f"{len(scenarios)} scenario rows, {sum(map(bool, overlays.values()))} overlays; "
              f"{len(changed)} files written, {len(stale_overlays)} stale overlays removed")
     log.debug("workbook rows not read:\n  " + "\n  ".join(f"{row}: {reason}" for row, reason in UNREAD_ROWS.items()))

@@ -16,9 +16,12 @@ import yaml
 from common import generate_inputs
 from common._workbook_translation import TEMPLATE_BACKSTOPPED_KEYS, UNREAD_ROWS
 from common.generate_inputs import (
+    CONSUMER_PATH,
     REGIONAL_SOURCES,
     SENSITIVITY_ROWS,
     build_scenarios,
+    compact,
+    dump,
     flatten,
     read_overrides,
     read_workbook_value,
@@ -75,14 +78,24 @@ NAMED_INPUTS = ({path: {"noneu": 1.0, "aus": 1.0, "global": 1.0, "bra": 3.0, "eu
 AREAS = {"AUS": {"zones": ["NSW1", "QLD1"]}, "ESP": {"market": "entsoe"}}
 
 
-def build_from_rows(changes_by_scenario: dict) -> tuple[pd.DataFrame, dict]:
-    """The scenario table and flattened overlays of AUS->ESP import rows with the given changes, on a base of zeros."""
+def build_from_rows(changes_by_scenario: dict, charges: dict | None = None) -> tuple[pd.DataFrame, dict]:
+    """The scenario table and flattened overlays of AUS->ESP import rows with the given changes, on a base of zeros.
+
+    With `charges` (by area), each scenario is charged as iron_steel unless it overrides
+    the consumer; the overlays then come back unflattened, as their charges are nested.
+    """
     scenario_rows = pd.DataFrame([{**IMPORT_ROW, "scenario_id": scenario, **changes}
                                   for scenario, changes in changes_by_scenario.items()])
-    assumptions = {}
+    assumptions, named_inputs = {}, dict(NAMED_INPUTS)
     for path in NAMED_INPUTS:
         set_nested(assumptions, path, 0.0)
-    scenarios, overlays = build_scenarios(scenario_rows, NAMED_INPUTS, assumptions, AREAS, default_partner_cells=4)
+    if charges is not None:
+        set_nested(assumptions, CONSUMER_PATH, "iron_steel")
+        named_inputs[CONSUMER_PATH] = {"iron_steel": "iron_steel", "standard": "standard"}
+    scenarios, overlays = build_scenarios(scenario_rows, named_inputs, assumptions, AREAS | {"DEU": {"market": "entsoe"}},
+                                          default_partner_cells=4, charges=charges)
+    if charges is not None:
+        return scenarios, overlays
     flat_overlays = {scenario: flatten(overlay) for scenario, overlay in overlays.items()}
     return scenarios, flat_overlays
 
@@ -196,6 +209,54 @@ def test_every_line_of_a_run_carries_how_its_electricity_is_charged():
     with pytest.raises(ValueError, match="unknown electricity_charges 'nationl'"):
         build_from_rows({"typo": {"electricity_charges": "nationl"}})
 
+def _charges(area: str) -> dict:
+    """An area's charges as read_charges_workbooks gives them, cut down to what the overlay test needs."""
+    priced = lambda rate: {"grid": {"regimes": [{"name": "h0-", "energy_by_period_eur_per_mwh": {"P6": rate}}]},
+                           "consumption": {"eur_per_mwh": 0.0, "components": {}}}
+    return {"area": area, "source": f"data/electricity_charges/{area}.xlsx", "workbook_sha256": "0" * 64,
+            "period_calendar": {"timezone": "Europe/Madrid", "holidays": ["2025-01-01"],
+                                "periods": [{"period": "P6", "months": [1, 2], "hour_from": 0, "hour_to": 8}]},
+            "consumers": {"iron_steel": priced(1.0), "standard": priced(2.0)}}
+
+
+def test_a_scenario_carries_the_charges_of_each_area_it_draws_electricity_in_that_has_a_workbook():
+    """An AUS->ESP import is charged on ESP's tariff where it melts, and at the proxy
+    fees in AUS, which has no workbook; a domestic AUS scenario carries no charges.
+    Only the consumer the scenario is charged as is written, unless it names another."""
+    _, overlays = build_from_rows({
+        "import": {},
+        "import-standard": {"sensitivity_overrides_JSON": json.dumps({CONSUMER_PATH: "standard"})},
+        "domestic-aus": {"scenario_group": "domestic", "steel_location": "AUS"},
+    }, charges={"ESP": _charges("ESP"), "DEU": _charges("DEU")})
+
+    esp = overlays["import"]["electricity_charges"]["areas"]
+    assert list(esp) == ["ESP"]
+    assert list(esp["ESP"]["consumers"]) == ["iron_steel"]
+    assert esp["ESP"]["workbook_sha256"] == "0" * 64
+    standard = overlays["import-standard"]["electricity_charges"]
+    assert standard["consumer"] == "standard"
+    assert list(standard["areas"]["ESP"]["consumers"]) == ["standard"]
+    assert "electricity_charges" not in overlays["domestic-aus"]
+
+
+def test_a_consumer_an_area_s_workbook_does_not_price_stops_the_build():
+    charges = {"ESP": {**_charges("ESP"), "consumers": {"iron_steel": _charges("ESP")["consumers"]["iron_steel"]}}}
+    with pytest.raises(ValueError, match=r"ESP.xlsx has no charges for consumer 'standard'"):
+        build_from_rows({"standard": {"sensitivity_overrides_JSON": json.dumps({CONSUMER_PATH: "standard"})}},
+                        charges=charges)
+
+
+def test_the_charges_calendars_are_written_a_row_to_a_line():
+    """A calendar's holidays, and each of its rows, on one line each, the regimes as
+    blocks; loading the YAML gives back the same values."""
+    charges = _charges("ESP")
+    text = dump(compact(charges))
+    assert "holidays: ['2025-01-01']" in text
+    assert "- {period: P6, months: [1, 2], hour_from: 0, hour_to: 8}" in text
+    assert "    - name: h0-\n" in text
+    assert yaml.safe_load(text) == charges
+
+
 @pytest.fixture
 def outputs_in_tmp(tmp_path, monkeypatch):
     """Run the generator on the real workbook, writing into tmp_path instead of config/."""
@@ -283,6 +344,35 @@ def test_every_key_taken_from_the_template_is_listed_with_why(outputs_in_tmp, mo
     with_read_and_regional_keys = TEMPLATE_BACKSTOPPED_KEYS | {"moe.el_mwh_per_t": "", "finance.origin_wacc": ""}
     monkeypatch.setattr(generate_inputs, "TEMPLATE_BACKSTOPPED_KEYS", with_read_and_regional_keys)
     with pytest.raises(ValueError, match=r"lists \['finance.origin_wacc', 'moe.el_mwh_per_t'\]"):
+        generate_inputs.main()
+    assert not (outputs_in_tmp / "generated").exists()
+
+
+def test_the_charges_workbooks_reach_the_overlays_of_their_areas_scenarios(outputs_in_tmp):
+    """On the real workbooks: the base names no area, a domestic ESP scenario's
+    overlay carries ESP's charges with its rates by tariff period, an AUS one none."""
+    generate_inputs.main()
+
+    assumptions = yaml.safe_load((outputs_in_tmp / "generated" / "assumptions.yaml").read_text())
+    assert assumptions["electricity_charges"] == {"consumer": "iron_steel", "areas": {}}
+    overlays = outputs_in_tmp / "overlays"
+    esp = yaml.safe_load((overlays / "domestic-ESP-h2-dri-eaf-solar-grid-p95.yaml").read_text())
+    charges = esp["electricity_charges"]["areas"]["ESP"]
+    assert list(charges["consumers"]) == ["iron_steel"]
+    assert charges["source"] == "data/electricity_charges/ESP.xlsx"
+    regimes = charges["consumers"]["iron_steel"]["grid"]["regimes"]
+    assert all(regime["energy_by_period_eur_per_mwh"]["P6"] > 0 for regime in regimes)
+    aus = yaml.safe_load((overlays / "domestic-AUS-h2-dri-eaf-solar-p95.yaml").read_text())
+    assert "electricity_charges" not in aus
+
+
+def test_a_charges_workbook_for_an_area_the_config_does_not_know_stops_the_build(outputs_in_tmp, monkeypatch):
+    charges_dir = outputs_in_tmp / "charges"
+    charges_dir.mkdir()
+    (charges_dir / "XYZ.xlsx").write_bytes((generate_inputs.DEFAULT_CHARGES_DIR / "DEU.xlsx").read_bytes())
+    monkeypatch.setattr(sys, "argv", ["generate_inputs", "--charges-dir", str(charges_dir)])
+
+    with pytest.raises(ValueError, match=r"'XYZ' is not an area of config.yaml's `areas`"):
         generate_inputs.main()
     assert not (outputs_in_tmp / "generated").exists()
 
