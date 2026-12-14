@@ -73,13 +73,6 @@ ROUTE_SUFFIX_BY_SCENARIO_GROUP = {"domestic": "", "import": "-export"}
 RES_CONFIGURATIONS = ("single", "mix")
 # A single technology's site; a mix's anchor sits at its bestsite-p95.
 SITE_VARIANTS = {"bestsite-p95": "bestsite-p95", "national-average": "area-average"}
-# A scenario column that no longer means anything -> why. Every area with a
-# charges workbook is charged on its own tariff, any other at the proxy `grid`
-# fees, so no scenario chooses between them.
-RETIRED_SCENARIO_COLUMNS = {
-    "electricity_charges": "every run is charged on each area's own tariff where the area has a charges "
-                           "workbook (data/electricity_charges/), at the proxy grid fees elsewhere",
-}
 # The region each area belongs to in the workbook's regional rows, by kind of row.
 AREA_REGIONS = {
     "DEU": {"wacc": "eu", "fom": "eu", "battery": "eu"},
@@ -240,10 +233,6 @@ def build_scenarios(scenario_rows: pd.DataFrame, named_inputs: dict, assumptions
     take by name: per sensitivity level and per region. A mix that names no
     res_partner_cells takes `default_partner_cells`.
     """
-    retired = sorted(set(RETIRED_SCENARIO_COLUMNS) & set(scenario_rows.columns))
-    if retired:
-        raise ValueError("the scenario rows have the retired columns " + "; ".join(
-            f"{column!r} ({RETIRED_SCENARIO_COLUMNS[column]})" for column in retired) + "; delete them")
     charges = charges or {}
     # Each area's charges as one consumer pays them, built once for all the scenarios charged so.
     charged_as = {}

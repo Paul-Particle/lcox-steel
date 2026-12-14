@@ -464,8 +464,7 @@ electricity-charges workbooks in `data/electricity_charges/`, and writes:
 - a scenario's overlay also carries the electricity charges of each area its
   runs draw electricity in that has a charges workbook,
   `data/electricity_charges/{area}.xlsx`, under `electricity_charges.areas`
-  (see "Electricity charges" below). A scenario column `electricity_charges`,
-  which once chose between proxy and national charges, stops the generator.
+  (see "Electricity charges" below).
 
 After editing a charges workbook, run the generator again, as after editing the
 input workbook: it rewrites only the overlays of the scenarios in that area, so

@@ -195,14 +195,6 @@ def test_unknown_or_contradicting_terms_stop_the_build():
     assert "national-average on the grid of an area that runs per zone" in message
 
 
-
-def test_the_retired_electricity_charges_column_stops_the_build():
-    """Every area with a charges workbook is charged on its tariff, so a column
-    choosing proxy or national would be read as meaning something it does not."""
-    with pytest.raises(ValueError, match=r"retired columns 'electricity_charges' \(every run is charged"):
-        build_from_rows({"national": {"electricity_charges": "national"}})
-
-
 def _charges(area: str) -> dict:
     """An area's charges as read_charges_workbooks gives them, cut down to what the overlay test needs."""
     priced = lambda rate: {"grid": {"regimes": [{"name": "h0-", "energy_by_period_eur_per_mwh": {"P6": rate}}]},
