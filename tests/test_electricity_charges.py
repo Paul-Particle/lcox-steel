@@ -13,7 +13,7 @@ import numpy as np
 import pandas as pd
 import pytest
 
-from scripts.grid import _tariff
+from common import _tariff
 
 COLUMNS = ["component", "model_variable", "value", "unit", "period", "h_min", "h_max",
            "e_min_mwh", "tier_from_mwh", "tier_to_mwh", "offpeak_min", "offpeak_max",

@@ -14,7 +14,7 @@ import pytest
 import yaml
 
 from conftest import REPO_ROOT
-from scripts.grid import _tariff
+from common import _tariff
 from scripts.solve import national_fees
 from scripts.solve.build_network import build_network
 from scripts.solve.solve_network import _tie_battery_inverter

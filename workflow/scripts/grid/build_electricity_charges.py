@@ -2,7 +2,7 @@
 
 An area with a workbook in data/electricity_charges/ gets its grid regimes, its
 consumption charge and its connection costs from it, for every consumer the
-workbook names (see scripts/grid/_tariff.py); the run picks one. An area
+workbook names (see common/_tariff.py); the run picks one. An area
 without one gets a file that leaves its grid and its connection on the `grid`
 block of the assumptions, as before, so a scenario overlay on those fees still
 applies, and charges nothing on consumption.
@@ -17,7 +17,7 @@ if "snakemake" not in globals():
     from common._stubs import snakemake
 
 from common._logging import configure_logging
-from scripts.grid import _tariff
+from common import _tariff
 
 configure_logging(snakemake)
 log = logging.getLogger(__name__)

@@ -9,7 +9,7 @@ for the consumer the config names (`electricity_charges.consumer`):
   period, for the rates by period that differ between regimes;
 * everything else as JSON in the Arrow schema metadata: the grid regimes the
   solve chooses between, the charges on consumption, the connection costs, and
-  where they came from (see scripts/grid/_tariff.py, `charges_frame`).
+  where they came from (see common/_tariff.py, `charges_frame`).
 
 An area without a workbook gets a file all the same, with a zero fee and no
 regimes: a national run there is charged as a proxy run is, on the
@@ -26,7 +26,7 @@ if "snakemake" not in globals():
     from common._stubs import snakemake
 
 from common._logging import configure_logging
-from scripts.grid import _tariff
+from common import _tariff
 
 configure_logging(snakemake)
 log = logging.getLogger(__name__)

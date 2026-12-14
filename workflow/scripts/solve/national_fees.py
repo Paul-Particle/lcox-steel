@@ -8,7 +8,7 @@ This module puts what they charge into the network and its optimisation:
 * **The grid connections** ("meters": the origin's `grid_import` and, on an
   export, the destination's `destination_supply`), each billed on its own
   area's tariff. A tariff is cut into regimes, each a linear bill that holds
-  in a band of utilisation hours and annual energy (scripts/grid/_tariff.py).
+  in a band of utilisation hours and annual energy (common/_tariff.py).
   The run is solved once per combination of the meters' regimes, each an LP
   with that regime's rates on the meter and its band as linear constraints,
   and the cheapest is kept (`solve_cheapest`). DEU has five regimes, so a
@@ -51,7 +51,7 @@ import pandas as pd
 import pypsa
 import xarray as xr
 
-from scripts.grid import _tariff
+from common import _tariff
 from scripts.solve._helpers_solve import annuity_factor, electricity_draw_ports
 
 log = logging.getLogger(__name__)
@@ -146,7 +146,7 @@ def lump_sum_eur_per_year(meter: Meter, grid_cfg: dict) -> float:
     """The connection's fixed one-off cost, annualised.
 
     Owed for building a connection at all, whatever its size. Every regime holds
-    from 1 GWh of import a year (scripts/grid/_tariff.py), so a grid run of a
+    from 1 GWh of import a year (common/_tariff.py), so a grid run of a
     workbook area always builds one, and the sum is a constant of every solve.
     """
     return connection_annuity(grid_cfg, meter.wacc) * float(meter.area.charges["connection"]["capex_eur"])
@@ -485,7 +485,7 @@ def add_regime_bounds(n: pypsa.Network, meter: Meter, regime: dict) -> None:
     area is refused (FRA's have none).
 
     The off-peak share is O / E, with O the import weighted hour by hour by the
-    area's off-peak weights (scripts/grid/_tariff.py, `offpeak_weights`): a
+    area's off-peak weights (common/_tariff.py, `offpeak_weights`): a
     ratio again, in again multiplied out (O ≥ offpeak_min · E, O ≤ offpeak_max · E).
     """
     h_min, h_max = _bound(regime["h_min"], 0.0), _bound(regime["h_max"], math.inf)
