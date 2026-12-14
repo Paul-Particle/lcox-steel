@@ -69,7 +69,7 @@ class Area:
     """One area's charges as the run is charged them, on the run's hours (`areas_from_assumptions`)."""
 
     area: str
-    charges: dict  # one consumer's charges (`_tariff.charges_frame`): grid regimes, consumption, connection
+    charges: dict  # the area's charges (`_tariff.charges_frame`): grid regimes, consumption, connection
     fee: pd.Series  # €/MWh on every imported MWh, hourly
     # Each hour's weight in the off-peak share; None for an area without an off-peak calendar.
     offpeak_weight: pd.Series | None = None
@@ -134,27 +134,25 @@ def areas_from_assumptions(assumptions: dict, area_names: Iterable[str], index: 
 
     An area under the assumptions' `electricity_charges.areas` (from the
     scenario's overlay, see common/generate_inputs.py) is charged on its own
-    tariff, as `electricity_charges.consumer`; any other at the `grid` block's
+    tariff, as `_tariff.CONSUMER` pays it; any other at the `grid` block's
     proxy fees, with nothing on consumption (`_tariff.default_charges`). Stops
     if a workbook has changed since its charges were written, as the run would
     be charged the old ones.
     """
-    settings = assumptions.get("electricity_charges") or {}
-    listed = settings.get("areas") or {}
+    listed = (assumptions.get("electricity_charges") or {}).get("areas") or {}
     areas = {}
     for area in dict.fromkeys(area_names):
         block = listed.get(area)
         if block is not None:
             check_workbook_unchanged(area, block)
-        charges = _tariff.for_consumer(block if block is not None else _tariff.default_charges(area),
-                                       settings.get("consumer"))
+        charges = block if block is not None else _tariff.default_charges(area)
         table, metadata = _tariff.charges_frame(charges, index)
         periods = table.get(_tariff.PERIOD_COLUMN)
         areas[area] = Area(area, metadata, table[_tariff.FEE_COLUMN], table.get(_tariff.OFFPEAK_COLUMN),
                            None if periods is None else periods.astype(object))
         hourly = metadata["hourly_fee"]
         log.info(f"{area}: charged as {areas[area].charged_as}"
-                 + (f" ({metadata['consumer']}, from {metadata['source']}): {len(areas[area].regimes)} regimes, "
+                 + (f" (from {metadata['source']}): {len(areas[area].regimes)} regimes, "
                     f"{hourly['eur_per_mwh']} EUR/MWh on every imported MWh"
                     + (f" and by period {hourly['eur_per_mwh_by_period']}" if hourly["eur_per_mwh_by_period"] else "")
                     if block is not None else ", the grid block's fees"))
@@ -812,7 +810,6 @@ def _meter_outcome(n: pypsa.Network, meter: Meter, regime: dict, grid_cfg: dict)
     return {
         "area": meter.area.area,
         "source": charges["source"],
-        "consumer": charges.get("consumer"),
         "regime": regime["name"],
         "h_min": regime["h_min"], "h_max": regime["h_max"],
         "e_min_mwh": regime["e_min_mwh"], "e_max_mwh": regime["e_max_mwh"],

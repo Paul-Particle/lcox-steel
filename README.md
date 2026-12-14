@@ -842,11 +842,17 @@ calendar sheets read their hours on the clock of the
 
 Which rows bill the plant is the workbook's `consumer` column: a row names the
 consumer it applies to (DEU: `iron_steel` or `standard`), or none for every
-one. A run is charged as `iron_steel` (the assumptions'
-`electricity_charges.consumer`), and only that consumer's charges are written
-into the overlays; the report's `electricity_consumer` says which a run was. To
-price a scenario as a standard consumer, name it in the row's overrides,
-`{"electricity_charges.consumer": "standard"}`, under a scenario name of its own.
+one. Every run is charged as `iron_steel` (`CONSUMER` in
+`workflow/common/_tariff.py`): the rows naming it and the rows naming no one.
+The `standard` rows (a plant without the energy-intensive reliefs, e.g. to
+show what the electricity would cost without them) stay in the workbooks but
+are not read. To bring `standard` back, make the consumer a setting again
+(`electricity_charges.consumer` in `config/.template.yaml`, with its entry in
+`TEMPLATE_BACKSTOPPED_KEYS`), have `build_charges` price each consumer the
+workbook names under a `consumers:` level, write the scenario's consumer into
+its overlay in `generate_inputs`, and let a row's overrides name it
+(`{"electricity_charges.consumer": "standard"}`). Commit 99b2e32 did all of
+this.
 
 `el_reduction_mwh_per_t_steel` is the electricity that turned ore into iron
 over the year, per tonne of steel produced, and `cost_electricity_reduction_eur_per_t_steel`

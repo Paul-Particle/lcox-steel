@@ -82,8 +82,6 @@ TEMPLATE_BACKSTOPPED_KEYS = {
     "briquetting.yield_t_per_t": "no workbook row: the HBI chain's iron losses, sourced in the template",
     "steel.final_demand_mt_per_year": "its workbook row is to be added",
     "natural_gas.price_eur_per_mwh": "the workbook gives only its low and high",
-    "electricity_charges.consumer": "no workbook row: the charges workbooks' consumer the plant is charged as, "
-                                    "iron_steel; an override can name another",
     **{key: "its workbook row is not provided yet" for key in ROWS_NOT_PROVIDED_YET},
     **{f"{plant}.p_min_pu": "to be discussed: is a minimum load the right approach?"
        for plant in ("h2-dri", "mix-dri", "ng-dri", "moe")},

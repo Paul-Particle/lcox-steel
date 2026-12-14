@@ -31,10 +31,10 @@ PRICE = pd.Series(np.where(INDEX.hour < 12, 30.0, 120.0), index=INDEX)
 SOLVER = {"output_flag": False}
 
 
-def _area(name="DEU", consumer="iron_steel") -> national_fees.Area:
+def _area(name="DEU") -> national_fees.Area:
     """The synthetic German tariff on the test's hours, as areas_from_assumptions builds it."""
-    charges = {"area": name, "source": "test", "consumer": consumer, "national_terms": {},
-               **_tariff._consumer_charges(GERMAN, consumer, "test")}
+    charges = {"area": name, "source": "test", "national_terms": {},
+               **_tariff._consumer_charges(GERMAN, _tariff.CONSUMER, "test")}
     table, metadata = _tariff.charges_frame(charges, INDEX)
     return national_fees.Area(name, metadata, table[_tariff.FEE_COLUMN])
 
@@ -86,7 +86,7 @@ def test_the_hourly_charges_move_only_what_every_regime_charges_alike():
     """The surcharges above the first GWh are the same in every regime, so they
     are the hourly fee; the Arbeitspreis differs and stays in the regimes. A
     regime's rate on top of the fee is what it charged before the split."""
-    charges = {"area": "DEU", "source": "test", **_tariff._consumer_charges(GERMAN, "iron_steel", "test")}
+    charges = {"area": "DEU", "source": "test", **_tariff._consumer_charges(GERMAN, _tariff.CONSUMER, "test")}
     table, metadata = _tariff.charges_frame(charges, INDEX)
     assert np.allclose(table[_tariff.FEE_COLUMN], 0.669 + 0.25)
     assert metadata["hourly_fee"]["components"] == {"kwkg_surcharge": 0.669, "s19_surcharge": 0.25}
@@ -184,8 +184,8 @@ def _offpeak_area(keep: str) -> national_fees.Area:
     """The German tariff with a discount from 60 % off-peak, and only the regimes whose name starts with `keep`."""
     sheet = pd.concat([GERMAN, _sheet(_row("anticyclical", "multiplier", 0.5, offpeak=(0.6, float("nan")),
                                            applies_to="leistungspreis, arbeitspreis"))], ignore_index=True)
-    charges = {"area": "DEU", "source": "test", "consumer": "iron_steel", "national_terms": {},
-               "offpeak_calendar": AFTERNOONS, **_tariff._consumer_charges(sheet, "iron_steel", "test")}
+    charges = {"area": "DEU", "source": "test", "national_terms": {},
+               "offpeak_calendar": AFTERNOONS, **_tariff._consumer_charges(sheet, _tariff.CONSUMER, "test")}
     table, metadata = _tariff.charges_frame(charges, INDEX)
     regimes = [regime for regime in metadata["grid"]["regimes"] if regime["name"].startswith(keep)]
     metadata = {**metadata, "grid": {"regimes": regimes}}
@@ -218,8 +218,8 @@ TAX = 18646.63
 def _taxed_area() -> national_fees.Area:
     sheet = pd.concat([GERMAN, _sheet(_row("capacity_tax", "peak_import_eur_per_mw_per_year", TAX))],
                       ignore_index=True)
-    charges = {"area": "DEU", "source": "test", "consumer": "iron_steel", "national_terms": {},
-               "peak_calendar": WEEKEND_PEAK, **_tariff._consumer_charges(sheet, "iron_steel", "test")}
+    charges = {"area": "DEU", "source": "test", "national_terms": {},
+               "peak_calendar": WEEKEND_PEAK, **_tariff._consumer_charges(sheet, _tariff.CONSUMER, "test")}
     table, metadata = _tariff.charges_frame(charges, INDEX)
     return national_fees.Area("DEU", metadata, table[_tariff.FEE_COLUMN])
 
@@ -257,8 +257,8 @@ def test_the_capacity_tax_moves_the_import_out_of_the_peak_hours():
 # average of the import, not the connection's size.
 def _windowed_area(window, keep="s19_discount_h8000-") -> national_fees.Area:
     """The German tariff measuring h over `window` hours, with only the regimes whose name starts with `keep`."""
-    charges = {"area": "DEU", "source": "test", "consumer": "iron_steel", "national_terms": {},
-               _tariff.UTILISATION_WINDOW: window, **_tariff._consumer_charges(GERMAN, "iron_steel", "test")}
+    charges = {"area": "DEU", "source": "test", "national_terms": {},
+               _tariff.UTILISATION_WINDOW: window, **_tariff._consumer_charges(GERMAN, _tariff.CONSUMER, "test")}
     table, metadata = _tariff.charges_frame(charges, INDEX)
     regimes = [regime for regime in metadata["grid"]["regimes"] if regime["name"].startswith(keep)]
     metadata = {**metadata, "grid": {"regimes": regimes}}
@@ -320,8 +320,8 @@ def _period_area(peaje=PEAJE) -> national_fees.Area:
         _row("system_charges_discount", "multiplier", CARGO_FACTOR, e_min=10_000, consumer="iron_steel",
              applies_to="system_charges_electricity_fee"),
     )
-    charges = {"area": "DEU", "source": "test", "consumer": "iron_steel", "national_terms": {},
-               "period_calendar": HALVES, **_tariff._consumer_charges(sheet, "iron_steel", "test")}
+    charges = {"area": "DEU", "source": "test", "national_terms": {},
+               "period_calendar": HALVES, **_tariff._consumer_charges(sheet, _tariff.CONSUMER, "test")}
     table, metadata = _tariff.charges_frame(charges, INDEX)
     return national_fees.Area("DEU", metadata, table[_tariff.FEE_COLUMN], None, table[_tariff.PERIOD_COLUMN])
 
@@ -373,9 +373,9 @@ def _contracted_area(morning_power: float) -> national_fees.Area:
         _row("power_fee", "fee_eur_per_mw_per_year", AFTERNOON_POWER, period="afternoon"),
         _row("electricity_fee", "fee_eur_per_mwh", 1.0),
     )
-    charges = {"area": "DEU", "source": "test", "consumer": "iron_steel", "national_terms": {},
+    charges = {"area": "DEU", "source": "test", "national_terms": {},
                "period_calendar": HALVES, _tariff.CONTRACTED_POWER_ORDER: ["morning", "afternoon"],
-               **_tariff._consumer_charges(sheet, "iron_steel", "test")}
+               **_tariff._consumer_charges(sheet, _tariff.CONSUMER, "test")}
     table, metadata = _tariff.charges_frame(charges, INDEX)
     return national_fees.Area("DEU", metadata, table[_tariff.FEE_COLUMN], None, table[_tariff.PERIOD_COLUMN])
 
@@ -433,8 +433,8 @@ def _price_share_area() -> national_fees.Area:
         _row("electricity_fee", "fee_eur_per_mwh", 2.0),
         _row("excise", "percent_of", EXCISE_SHARE, applies_to="wholesale, network_losses, electricity_fee"),
     )
-    charges = {"area": "DEU", "source": "test", "consumer": "iron_steel", "national_terms": {},
-               "period_calendar": HALVES, **_tariff._consumer_charges(sheet, "iron_steel", "test")}
+    charges = {"area": "DEU", "source": "test", "national_terms": {},
+               "period_calendar": HALVES, **_tariff._consumer_charges(sheet, _tariff.CONSUMER, "test")}
     table, metadata = _tariff.charges_frame(charges, INDEX)
     return national_fees.Area("DEU", metadata, table[_tariff.FEE_COLUMN], None, table[_tariff.PERIOD_COLUMN])
 
@@ -480,8 +480,8 @@ def _floored_area(rebate_floor=None, tax_floor=None, rebate=0.1, tax=1.0) -> nat
         _row("tax", "percent_of", tax, applies_to="fee", params=params(tax_floor)),
     )
     sheet["params"] = sheet["params"].astype(object)
-    charges = {"area": "DEU", "source": "test", "consumer": "iron_steel", "national_terms": {},
-               **_tariff._consumer_charges(sheet, "iron_steel", "test")}
+    charges = {"area": "DEU", "source": "test", "national_terms": {},
+               **_tariff._consumer_charges(sheet, _tariff.CONSUMER, "test")}
     table, metadata = _tariff.charges_frame(charges, INDEX)
     return national_fees.Area("DEU", metadata, table[_tariff.FEE_COLUMN])
 
@@ -556,8 +556,8 @@ def _grant_area(floor: float) -> national_fees.Area:
         _row("tax", "percent_of", 1.0, applies_to="fee"),
     )
     sheet["params"] = sheet["params"].astype(object)
-    charges = {"area": "DEU", "source": "test", "consumer": "iron_steel", "national_terms": {},
-               **_tariff._consumer_charges(sheet, "iron_steel", "test")}
+    charges = {"area": "DEU", "source": "test", "national_terms": {},
+               **_tariff._consumer_charges(sheet, _tariff.CONSUMER, "test")}
     table, metadata = _tariff.charges_frame(charges, INDEX)
     return national_fees.Area("DEU", metadata, table[_tariff.FEE_COLUMN])
 
@@ -590,16 +590,15 @@ def _workbook_block(tmp_path) -> dict:
     stand-in workbook file whose hash the solve checks."""
     workbook = tmp_path / "DEU.xlsx"
     workbook.write_bytes(b"stand-in for the DEU charges workbook")
-    consumer = _tariff._consumer_charges(GERMAN, "iron_steel", "test")
     return {"area": "DEU", "source": str(workbook),
             "workbook_sha256": hashlib.sha256(workbook.read_bytes()).hexdigest(),
             "national_terms": {}, "offpeak_calendar": None, "peak_calendar": None, "period_calendar": None,
             _tariff.CONTRACTED_POWER_ORDER: None, _tariff.UTILISATION_WINDOW: None,
-            "consumers": {"iron_steel": consumer}}
+            **_tariff._consumer_charges(GERMAN, _tariff.CONSUMER, "test")}
 
 
 def _assumptions(areas: dict) -> dict:
-    return {**TEMPLATE, "electricity_charges": {"consumer": "iron_steel", "areas": areas}}
+    return {**TEMPLATE, "electricity_charges": {"areas": areas}}
 
 
 def test_an_area_in_the_overlay_is_charged_on_its_tariff_and_any_other_at_the_proxy_fees(tmp_path):

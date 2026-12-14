@@ -41,9 +41,6 @@ OVERLAYS_DIR = CONFIG_DIR / "overlays"
 DEFAULT_WORKBOOK = REPO_ROOT / "data" / "assumptions" / "Assumptions_yaml_inputs.xlsx"
 # One workbook per area with charges of its own, named after the area (DEU.xlsx).
 DEFAULT_CHARGES_DIR = REPO_ROOT / "data" / "electricity_charges"
-# Which of the charges workbooks' consumers a scenario is charged as; an override
-# can name another one the workbooks price (DEU: standard).
-CONSUMER_PATH = "electricity_charges.consumer"
 INPUTS_SHEET = "assumptions_inputs"
 SCENARIOS_SHEET = "scenarios_clean"
 RELATIVE_CHANGE = re.compile(r"^([+-]\d+(?:\.\d+)?)%$")
@@ -183,7 +180,7 @@ def compact(node, in_list: bool = False):
 
 def read_charges_workbooks(charges_dir: Path, areas: dict) -> dict[str, dict]:
     """Each area's charges, by area, from the workbooks in `charges_dir`, as
-    `_tariff.build_charges` reads them, with every consumer the workbook prices.
+    `_tariff.build_charges` reads them, as `_tariff.CONSUMER` pays them.
 
     Each carries its workbook's path, relative to the repository, and the
     workbook's SHA-256, by which the solve tells a workbook edited since from
@@ -200,25 +197,15 @@ def read_charges_workbooks(charges_dir: Path, areas: dict) -> dict[str, dict]:
         block = _tariff.build_charges(path, area)
         # Every workbook prices building the connection; without it a grid run
         # would build one for free.
-        unconnected = sorted(consumer for consumer, own in block["consumers"].items()
-                             if not (own.get("connection") or {}).get("components"))
-        if unconnected:
+        if not (block.get("connection") or {}).get("components"):
             raise ValueError(f"{path} gives no connection costs (no connection_capex_eur_per_mw or "
-                             f"connection_capex_eur row) for consumers {unconnected}")
+                             f"connection_capex_eur row)")
         source = path.resolve()
         source = source.relative_to(REPO_ROOT) if source.is_relative_to(REPO_ROOT) else source
         charges[area] = {"area": area, "source": source.as_posix(),
                          "workbook_sha256": hashlib.sha256(path.read_bytes()).hexdigest(),
                          **{key: value for key, value in block.items() if key not in ("area", "source")}}
     return charges
-
-
-def charges_for_consumer(charges: dict, consumer: str) -> dict:
-    """One area's charges with only `consumer`'s, as a scenario's overlay holds them."""
-    if consumer not in charges["consumers"]:
-        raise ValueError(f"{charges['source']} has no charges for consumer {consumer!r} "
-                         f"(it has {sorted(charges['consumers'])})")
-    return compact({**charges, "consumers": {consumer: charges["consumers"][consumer]}})
 
 
 def read_overrides(cell) -> dict:
@@ -236,16 +223,13 @@ def build_scenarios(scenario_rows: pd.DataFrame, named_inputs: dict, assumptions
     columns mean. It has one run, or one per market zone when it draws on the grid of
     an area that trades through zones. Its overlay holds the values of its locations'
     regions, then its overrides, then the electricity charges of each area its runs
-    draw electricity in that has a charges workbook (`charges`, by area), as the
-    consumer it is charged as. `named_inputs` holds the workbook values a key can
+    draw electricity in that has a charges workbook (`charges`, by area).
+    `named_inputs` holds the workbook values a key can
     take by name: per sensitivity level and per region. A mix that names no
     res_partner_cells takes `default_partner_cells`.
     """
-    charges = charges or {}
-    # Each area's charges as one consumer pays them, built once for all the scenarios charged so.
-    charged_as = {}
-    charged = lambda area, consumer: charged_as.setdefault(
-        (area, consumer), charges_for_consumer(charges[area], consumer))
+    # Each area's charges as its scenarios' overlays hold them, built once for all of them.
+    charged = {area: compact(block) for area, block in (charges or {}).items()}
     base_values = flatten(assumptions)
     duplicated_ids = scenario_rows["scenario_id"].duplicated(keep=False)
     row_ranges = lambda numbers: ", ".join(
@@ -357,13 +341,8 @@ def build_scenarios(scenario_rows: pd.DataFrame, named_inputs: dict, assumptions
         # Every area the runs draw electricity in, its grid's or its renewables', is
         # charged on its own tariff where it has a workbook; any other at the
         # assumptions' proxy `grid` fees.
-        consumer = settings.get(CONSUMER_PATH, base_values.get(CONSUMER_PATH))
-        try:
-            for area in sorted({origin, *run_areas, destination} & set(charges)):
-                settings[f"electricity_charges.areas.{area}"] = charged(area, consumer)
-        except ValueError as error:
-            flag(str(error))
-            continue
+        for area in sorted({origin, *run_areas, destination} & set(charged)):
+            settings[f"electricity_charges.areas.{area}"] = charged[area]
         settings_by_scenario[row.scenario_id] = settings
         # A run is named after its origin, an import's after its destination too.
         # The origin's series first, then the destination's: the solve reads the
@@ -462,10 +441,7 @@ def main() -> None:
     for path, value in base_values.items():
         set_nested(assumptions, path, value)
     charges = read_charges_workbooks(arguments.charges_dir, areas)
-    # An override may charge a scenario as any consumer a charges workbook prices.
-    named_consumers = {CONSUMER_PATH: {consumer: consumer for block in charges.values()
-                                       for consumer in block["consumers"]}}
-    scenarios, overlays = build_scenarios(scenario_rows, named_sensitivity_inputs | named_regional_inputs | named_consumers,
+    scenarios, overlays = build_scenarios(scenario_rows, named_sensitivity_inputs | named_regional_inputs,
                                           assumptions, areas, default_partner_cells, charges)
     # Template key -> how many scenarios run on its value, as neither the workbook nor their overlay sets it.
     flat_overlays = [flatten(overlay) for overlay in overlays.values()]

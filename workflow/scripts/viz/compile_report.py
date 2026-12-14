@@ -1211,7 +1211,6 @@ def extract_summary(
     for generator, prefix in (("grid_import", "grid"), ("destination_supply", "destination_grid")):
         bill = _national_bill(n, generator)
         if bill is not None:
-            summary["electricity_consumer"] = bill.get("consumer")
             summary[f"{prefix}_tariff_regime"] = bill["regime"]
             summary[f"{prefix}_utilisation_hours"] = bill["utilisation_hours"]
     # Per-group annual cost columns, zeros written out: they stack to the total,

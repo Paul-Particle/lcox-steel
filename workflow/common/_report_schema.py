@@ -327,10 +327,6 @@ REPORT_FIELDS = {
     # A domestic run's two are the same area's.
     "origin_electricity_charges": UNDEFINED,
     "destination_electricity_charges": UNDEFINED,
-    # Where a connection is charged nationally, which of the workbooks' consumers
-    # it was charged as (assumptions `electricity_charges.consumer`): `iron_steel`
-    # unless the scenario names another.
-    "electricity_consumer": UNDEFINED,
 
     # Annual system cost and the groups it is made of.
     "total_annual_cost_meur": ZERO,
@@ -770,7 +766,7 @@ MORE_DECIMALS = tuple(field for field in REPORT_FIELDS
 # file, so everything below them is numbers and a reader can skip straight to it.
 IDENTITY_FIELDS = ("scenario", "run", "origin", "destination", "route", "start_date", "end_date",
                    *(variant_field(tech) for tech in INPUT_TECHS),
-                   "origin_electricity_charges", "destination_electricity_charges", "electricity_consumer",
+                   "origin_electricity_charges", "destination_electricity_charges",
                    # Prose, not a measurement: everything outside this tuple is
                    # coerced to a number when a report is read back.
                    "emissions_basis", "emissions_unavailable_reason",

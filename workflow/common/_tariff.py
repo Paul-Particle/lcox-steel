@@ -207,6 +207,14 @@ INF = math.inf
 # always builds. Every regime holds from here (see build_regimes).
 ASSUMED_MIN_ANNUAL_IMPORT_MWH = 1_000.0
 
+# The consumer every run is charged as: the tariff sheet's rows with no
+# consumer, and those naming this one. Rows naming another (DEU's `standard`,
+# a plant without the energy-intensive reliefs) stay in the workbooks unread.
+# To price `standard` again, make this a setting
+# (`electricity_charges.consumer`) and price each named consumer, as commit
+# 99b2e32 did.
+CONSUMER = "iron_steel"
+
 
 @dataclass
 class Regime:
@@ -1217,21 +1225,19 @@ def read_contracted_power_order(sheets: dict, source: str) -> list[str] | None:
 def build_charges(path: Path, area: str) -> dict:
     """One area's charges, as generate_inputs writes them into the overlays of its scenarios.
 
-    One entry under `consumers` per consumer the tariff sheet's `consumer`
-    column names (DEU: iron_steel and standard), each with what a plant charged as
-    that consumer pays: `grid`, the regimes the solve tries where the run
-    buys grid power; `consumption`, the charge on every MWh the
-    plant's processes draw; `connection`, the one-off cost of building the grid
-    connection. A row with no consumer bills every one. Which consumer a run is
-    charged as is the assumptions' `electricity_charges.consumer`, not the
-    workbook's: iron_steel, unless a scenario names another (see `for_consumer`).
+    What a plant charged as `CONSUMER` pays: `grid`, the regimes the solve
+    tries where the run buys grid power; `consumption`, the charge on every
+    MWh the plant's processes draw; `connection`, the one-off cost of building
+    the grid connection; `capacity_tax`, the charge on the import in the peak
+    hours. A row with no consumer bills every consumer; a row naming another
+    (DEU's `standard`) is left out.
     """
     source = str(path)
     tariff = read_workbook(path)
-    # Every consumer the workbook names, each priced in full; the run picks one.
-    consumers = sorted(tariff["consumer"].dropna().astype(str).str.strip().unique())
-    if not consumers:
-        raise ValueError(f"{source}: the tariff sheet's consumer column names no consumer")
+    named = set(tariff["consumer"].dropna().astype(str).str.strip())
+    if named and CONSUMER not in named:
+        raise ValueError(f"{source}: the tariff sheet's consumer column names {sorted(named)} but not {CONSUMER!r}, "
+                         f"the consumer every run is charged as")
 
     rows = tariff[tariff["model_variable"].isin(UNITS)]
     # What each component is, for the report's list of charges: the workbook's
@@ -1240,12 +1246,12 @@ def build_charges(path: Path, area: str) -> dict:
     terms = {row.component: (None if pd.isna(row.national_term) else row.national_term)
              for row in rows.itertuples()}
 
-    priced = {consumer: _consumer_charges(tariff, consumer, source) for consumer in consumers}
+    priced = _consumer_charges(tariff, CONSUMER, source)
     sheets = pd.read_excel(path, sheet_name=None)
     # A discount that holds for an off-peak range needs the hours' weights.
     calendar = read_offpeak_calendar(path, sheets)
     if calendar is None:
-        conditioned = sorted({regime["name"] for own in priced.values() for regime in own["grid"]["regimes"]
+        conditioned = sorted({regime["name"] for regime in priced["grid"]["regimes"]
                               if regime["offpeak_min"] or regime["offpeak_max"] is not None})
         if conditioned:
             raise ValueError(f"{source}: regimes {conditioned} hold for an off-peak share, but the workbook has "
@@ -1253,27 +1259,26 @@ def build_charges(path: Path, area: str) -> dict:
     # A capacity tax needs the peak hours it is charged on.
     peak_calendar = read_peak_calendar(path, sheets)
     if peak_calendar is None:
-        taxed = sorted({name for own in priced.values() for name in own["capacity_tax"]["components"]})
+        taxed = sorted(priced["capacity_tax"]["components"])
         if taxed:
             raise ValueError(f"{source}: {taxed} are charged on the import in the peak hours, but the workbook "
                              f"has no {PEAK_PERIODS_SHEET!r} sheet, or an empty one, that says which they are")
     # Rates by tariff period need the hours of each period, and a period the
     # tariff names that the calendar does not would charge no hour at all.
     period_calendar = read_period_calendar(path, sheets)
-    named = sorted({str(period).strip() for period in tariff.get("period", pd.Series(dtype=object)).dropna()})
-    if named and period_calendar is None:
-        raise ValueError(f"{source}: the tariff names periods {named}, but the workbook has no "
+    periods = sorted({str(period).strip() for period in tariff.get("period", pd.Series(dtype=object)).dropna()})
+    if periods and period_calendar is None:
+        raise ValueError(f"{source}: the tariff names periods {periods}, but the workbook has no "
                          f"{PERIODS_SHEET!r} sheet, or an empty one, that says which hours they are")
-    if named:
-        unknown = sorted(set(named) - {row["period"] for row in period_calendar["periods"]})
+    if periods:
+        unknown = sorted(set(periods) - {row["period"] for row in period_calendar["periods"]})
         if unknown:
             raise ValueError(f"{source}: the tariff names periods {unknown} that the {PERIODS_SHEET} sheet has no hours for")
     # Power rates by period are charged on a contracted power per period, which
     # needs the order they rise in, over every period of the calendar: a
     # period left out would leave its hours' import unbounded by any of them.
     order = read_contracted_power_order(sheets, source)
-    contracted = any(regime["capacity_by_period_eur_per_mw_per_year"]
-                     for own in priced.values() for regime in own["grid"]["regimes"])
+    contracted = any(regime["capacity_by_period_eur_per_mw_per_year"] for regime in priced["grid"]["regimes"])
     if contracted:
         if order is None:
             raise ValueError(f"{source}: the tariff has power rates by period, but the settings sheet has no "
@@ -1292,50 +1297,24 @@ def build_charges(path: Path, area: str) -> dict:
         "period_calendar": period_calendar,
         CONTRACTED_POWER_ORDER: order if contracted else None,
         UTILISATION_WINDOW: read_utilisation_window(sheets, source),
-        "consumers": priced,
+        **priced,
     }
 
 
 def default_charges(area: str) -> dict:
     """An area without a workbook: its grid and its connection are priced from
-    the assumptions' proxy `grid` block, and nothing is charged on consumption, whichever
-    consumer the run is charged as."""
+    the assumptions' proxy `grid` block, and nothing is charged on consumption."""
     return {"area": area, "source": "config", "national_terms": {}, "offpeak_calendar": None,
             "peak_calendar": None, "period_calendar": None, CONTRACTED_POWER_ORDER: None,
-            UTILISATION_WINDOW: None, "consumers": None}
-
-
-def for_consumer(charges: dict | None, consumer: str) -> dict | None:
-    """An area's charges as one consumer pays them, as the solve and the report read them.
-
-    `charges` is one area's charges (`build_charges`, or `default_charges`);
-    `consumer` the assumptions' `electricity_charges.consumer`. An area without
-    a workbook charges every consumer the same: the proxy grid fees and nothing
-    on consumption.
-    """
-    if charges is None:
-        return None
-    flat = {"area": charges["area"], "source": charges["source"], "consumer": consumer,
-            "national_terms": charges.get("national_terms") or {},
-            "offpeak_calendar": charges.get("offpeak_calendar"),
-            "peak_calendar": charges.get("peak_calendar"),
-            "period_calendar": charges.get("period_calendar"),
-            CONTRACTED_POWER_ORDER: charges.get(CONTRACTED_POWER_ORDER),
-            UTILISATION_WINDOW: charges.get(UTILISATION_WINDOW)}
-    if charges.get("consumers") is None:
-        return {**flat, "grid": {"regimes": None},
-                "consumption": {"eur_per_mwh": 0.0, "components": {}}, "connection": None,
-                "capacity_tax": {"eur_per_mw_per_year": 0.0, "components": {}}}
-    if consumer not in charges["consumers"]:
-        raise ValueError(f"{charges['source']}: no charges for consumer {consumer!r}; "
-                         f"the workbook names {sorted(charges['consumers'])}")
-    return {**flat, **charges["consumers"][consumer]}
+            UTILISATION_WINDOW: None, "grid": {"regimes": None},
+            "consumption": {"eur_per_mwh": 0.0, "components": {}}, "connection": None,
+            "capacity_tax": {"eur_per_mw_per_year": 0.0, "components": {}}}
 
 
 # -- The charges by hour: what the solve prices the grid import with ----------
 #
-# Built at solve time on the run's own hours (charges_frame), from one
-# consumer's charges as the scenario's overlay holds them: what varies by hour
+# Built at solve time on the run's own hours (charges_frame), from an area's
+# charges as the scenario's overlay holds them: what varies by hour
 # in a column, the rest beside it.
 
 # The column: €/MWh on every MWh imported over the grid, on top of the market
@@ -1371,7 +1350,7 @@ def split_hourly(charges: dict) -> tuple[dict, dict]:
     electro-intensive discount scales in its regimes only) stays in them, and
     the solve prices it hour by hour from the period column.
 
-    `charges` is one consumer's charges (`for_consumer`). Returns the rates
+    `charges` is one area's charges (`build_charges`, `default_charges`). Returns the rates
     moved, by component (a €/MWh, or a €/MWh by period), and `charges` with
     the regimes reduced by them. An area without regimes (no workbook) moves
     nothing.
@@ -1447,7 +1426,7 @@ def hourly_by_period(rates: dict, periods: pd.Series | None, source: str = "") -
 
 
 def charges_frame(charges: dict, index: pd.DatetimeIndex) -> tuple[pd.DataFrame, dict]:
-    """One consumer's charges on the run's hours `index`: the hourly table the
+    """An area's charges on the run's hours `index`: the hourly table the
     solve prices the grid import with, and the charges it reads beside it.
 
     The fee is the same in every hour for DEU and FRA, whose tariffs charge no

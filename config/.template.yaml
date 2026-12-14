@@ -334,15 +334,11 @@ grid:
   fee_eur_per_mwh: 0.0
 
 electricity_charges:
-  # Which consumer of an area's charges workbook a run is charged as: its grid
-  # regimes, its charges on consumption, its connection costs. `iron_steel` is
-  # the plant the model is for (NACE 24.10, basic iron and steel); DEU's,
-  # FRA's and ESP's workbooks also price a `standard` consumer.
-  consumer: iron_steel
-  # Each area's own charges, by area, from data/electricity_charges/{area}.xlsx:
-  # generate_inputs writes them into the overlay of each scenario that draws
-  # electricity in the area. An area not listed is charged the proxy fees of
-  # the `grid` block above.
+  # Each area's own charges, by area, from data/electricity_charges/{area}.xlsx,
+  # as an `iron_steel` plant pays them (NACE 24.10, basic iron and steel; the
+  # workbooks' `standard` rows are not read): generate_inputs writes them into
+  # the overlay of each scenario that draws electricity in the area. An area
+  # not listed is charged the proxy fees of the `grid` block above.
   areas: {}
 
 transport:

@@ -387,27 +387,36 @@ def test_the_connection_costs_are_read_per_mw_and_once_by_component():
     }
 
 
-def test_every_consumer_the_sheet_names_gets_its_own_charges():
-    """iron_steel and standard each get the rows that name them plus the rows that
-    name no one; the run picks one by name."""
-    area = {"area": "DEU", "source": "test", "national_terms": {},
-            "consumers": {consumer: _tariff._consumer_charges(GERMAN, consumer, "test")
-                          for consumer in ("iron_steel", "standard")}}
-    steel, standard = (_tariff.for_consumer(area, consumer) for consumer in ("iron_steel", "standard"))
-    assert (steel["consumer"], standard["consumer"]) == ("iron_steel", "standard")
-    assert steel["consumption"]["eur_per_mwh"] == pytest.approx(-30.79)
-    assert standard["consumption"]["eur_per_mwh"] == 0
-    # The standard consumer pays the Stromsteuer, and the higher §19 surcharge
-    # above the first GWh, on every MWh.
-    steel_rate = steel["grid"]["regimes"][0]["energy_eur_per_mwh"]
-    assert standard["grid"]["regimes"][0]["energy_eur_per_mwh"] - steel_rate == pytest.approx(20.5 + 0.25)
-    with pytest.raises(ValueError, match="no charges for consumer 'chemicals'"):
-        _tariff.for_consumer(area, "chemicals")
+def _write_tariff(path, sheet: pd.DataFrame) -> None:
+    sheet = sheet.copy()
+    if "national_term" not in sheet:
+        sheet["national_term"] = None
+    with pd.ExcelWriter(path) as writer:
+        sheet.to_excel(writer, sheet_name="tariff", index=False)
 
 
-def test_an_area_without_a_workbook_charges_every_consumer_the_configs_grid_fees():
-    charges = _tariff.for_consumer(_tariff.default_charges("AUS"), "standard")
-    assert charges["consumer"] == "standard" and charges["source"] == "config"
+def test_only_the_iron_steel_consumer_is_priced(tmp_path):
+    """The rows that name iron_steel and those that name no one; the rows naming
+    standard stay in the workbook, unread."""
+    path = tmp_path / "DEU.xlsx"
+    _write_tariff(path, GERMAN)
+    charges = _tariff.build_charges(path, "DEU")
+    steel = _tariff._consumer_charges(GERMAN, "iron_steel", str(path))
+    assert "consumers" not in charges and "consumer" not in charges
+    assert charges["consumption"]["eur_per_mwh"] == pytest.approx(-30.79)
+    assert charges["grid"] == steel["grid"] and charges["connection"] == steel["connection"]
+
+
+def test_a_workbook_that_names_consumers_but_not_iron_steel_is_refused(tmp_path):
+    path = tmp_path / "DEU.xlsx"
+    _write_tariff(path, GERMAN.assign(consumer=GERMAN["consumer"].replace("iron_steel", "chemicals")))
+    with pytest.raises(ValueError, match="names \\['chemicals', 'standard'\\] but not 'iron_steel'"):
+        _tariff.build_charges(path, "DEU")
+
+
+def test_an_area_without_a_workbook_is_charged_the_configs_grid_fees():
+    charges = _tariff.default_charges("AUS")
+    assert charges["source"] == "config"
     assert charges["grid"]["regimes"] is None and charges["connection"] is None
     assert charges["consumption"]["eur_per_mwh"] == 0.0
 
@@ -816,7 +825,6 @@ def test_the_period_calendar_is_read_from_the_periods_sheet(tmp_path):
     _write_spanish(path, SPANISH_CALENDAR["periods"])
     charges = _tariff.build_charges(path, "ESP")
     assert charges["period_calendar"] == SPANISH_CALENDAR
-    assert _tariff.for_consumer(charges, "iron_steel")["period_calendar"] == SPANISH_CALENDAR
 
 
 def test_a_period_the_calendar_has_no_hours_for_is_refused(tmp_path):
@@ -838,7 +846,6 @@ def test_power_rates_by_period_need_the_order_the_contracted_powers_rise_in(tmp_
     _write_spanish(path, SPANISH_CALENDAR["periods"], sheet=SPANISH_POWER, order="P1, P2, P3, P4, P5, P6")
     charges = _tariff.build_charges(path, "ESP")
     assert charges[_tariff.CONTRACTED_POWER_ORDER] == P
-    assert _tariff.for_consumer(charges, "iron_steel")[_tariff.CONTRACTED_POWER_ORDER] == P
 
 
 def test_a_tariff_without_power_rates_by_period_needs_no_order(tmp_path):
