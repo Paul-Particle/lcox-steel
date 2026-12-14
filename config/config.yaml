@@ -25,6 +25,22 @@ scenarios: config/generated/scenarios.csv
 # solve stops if the installed highspy rejects any of them.
 solving:
   options: {}
+  # When a solve stops short of an optimum ("Unknown", "Iteration limit"), the
+  # same LP once more with these options, beside the rule's threads. Empty: no
+  # second try. A machine that solves with HiPO sets them in its overlay.
+  fallback_options: {}
+
+electricity_charges:
+  # Which consumer of an area's electricity-charges workbook
+  # (data/electricity_charges/{area}.xlsx, its tariff sheet's `consumer`
+  # column) every national run is charged as: its grid regimes, its charges on
+  # consumption, its connection costs. `iron_steel` is the plant the model is
+  # for, making iron, steel or both (NACE 24.10, basic iron and steel).
+  # Proxy runs (scenarios.csv `electricity_charges` = proxy) read none of this.
+  # To price the same plant as a standard consumer, run in a checkout of its
+  # own, as the results go to the same paths:
+  #   snakemake --config electricity_charges='{consumer: standard}'
+  consumer: iron_steel
 
 entsoe:
   # Per-(area, data_type) downloads are pulled on demand by the scenario tables;
