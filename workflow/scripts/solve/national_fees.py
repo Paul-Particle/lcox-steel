@@ -1,8 +1,9 @@
-"""A national run's electricity charges, in the optimisation.
+"""A run's electricity charges, in the optimisation.
 
-A run whose scenario table says `electricity_charges: national` reads one
-charges parquet per area it draws electricity in (scripts/grid/
-build_national_charges.py): the origin's and, on an export, the destination's.
+Every run is charged on the tariff of each area it draws electricity in, the
+origin's and, on an export, the destination's, where the area has a charges
+workbook: generate_inputs writes the area's charges into the scenario's
+overlay, under `electricity_charges.areas` (see `areas_from_assumptions`).
 This module puts what they charge into the network and its optimisation:
 
 * **The grid connections** ("meters": the origin's `grid_import` and, on an
@@ -23,8 +24,9 @@ This module puts what they charge into the network and its optimisation:
   meter's own prices before the solve. With the hours fixed, it is a €/MWh on
   the import in them, the same in every regime (see `capacity_tax_per_mwh`).
 
-An area without a workbook leaves its meter on the assumptions' `grid` fees, as
-a proxy run, and charges nothing on consumption.
+An area without a workbook leaves its meter on the assumptions' proxy `grid`
+fees and charges nothing on consumption. A run with no workbook area solves
+once, as build_network priced it.
 
 One solve per regime rather than one MILP that picks the regime with binary
 variables: on a full year of hourly snapshots HiGHS took over 50 minutes on
@@ -40,18 +42,19 @@ connection's fixed one-off sum, and each side's charge on consumption.
 
 from __future__ import annotations
 
+import hashlib
 import itertools
 import logging
 import math
-from collections.abc import Callable
+from collections.abc import Callable, Iterable
 from dataclasses import dataclass
-from pathlib import Path
 
 import pandas as pd
 import pypsa
 import xarray as xr
 
 from common import _tariff
+from common._paths import REPO_ROOT
 from scripts.solve._helpers_solve import annuity_factor, electricity_draw_ports
 
 log = logging.getLogger(__name__)
@@ -63,10 +66,10 @@ DESTINATION_SUPPLY = "destination_supply"
 
 @dataclass
 class Area:
-    """One area's charges as a national run reads them from its charges parquet."""
+    """One area's charges as the run is charged them, on the run's hours (`areas_from_assumptions`)."""
 
     area: str
-    charges: dict  # the parquet's metadata: grid regimes, consumption, connection
+    charges: dict  # one consumer's charges (`_tariff.charges_frame`): grid regimes, consumption, connection
     fee: pd.Series  # €/MWh on every imported MWh, hourly
     # Each hour's weight in the off-peak share; None for an area without an off-peak calendar.
     offpeak_weight: pd.Series | None = None
@@ -76,6 +79,11 @@ class Area:
     @property
     def regimes(self) -> list[dict] | None:
         return (self.charges.get("grid") or {}).get("regimes")
+
+    @property
+    def charged_as(self) -> str:
+        """`national`, on the area's own tariff, or `proxy`, on the assumptions' `grid` fees."""
+        return "national" if self.regimes else "proxy"
 
     @property
     def consumption_eur_per_mwh(self) -> float:
@@ -117,20 +125,58 @@ class Meter:
             return pd.Series(False, index=snapshots)
         calendar = self.area.charges.get("peak_calendar")
         if not calendar:
-            raise ValueError(f"{self.area.area} charges a capacity tax but its charges parquet has no peak calendar")
+            raise ValueError(f"{self.area.area} charges a capacity tax but its charges have no peak calendar")
         return _tariff.capacity_peak_hours(calendar, self.price.reindex(snapshots), self.area.charges.get("source", ""))
 
 
-def read_areas(paths: list) -> dict[str, Area]:
-    """Each area's charges, by area, from the run's charges parquets."""
+def areas_from_assumptions(assumptions: dict, area_names: Iterable[str], index: pd.DatetimeIndex) -> dict[str, Area]:
+    """Each of the run's areas' charges, by area, on the run's hours `index`.
+
+    An area under the assumptions' `electricity_charges.areas` (from the
+    scenario's overlay, see common/generate_inputs.py) is charged on its own
+    tariff, as `electricity_charges.consumer`; any other at the `grid` block's
+    proxy fees, with nothing on consumption (`_tariff.default_charges`). A
+    workbook that gives no connection costs is charged the `grid` block's per
+    MW. Stops if a workbook has changed since its charges were written, as the
+    run would be charged the old ones.
+    """
+    settings = assumptions.get("electricity_charges") or {}
+    listed = settings.get("areas") or {}
     areas = {}
-    for raw in paths:
-        table, charges = _tariff.read_charges_parquet(Path(raw))
+    for area in dict.fromkeys(area_names):
+        block = listed.get(area)
+        if block is not None:
+            check_workbook_unchanged(area, block)
+        charges = _tariff.for_consumer(block if block is not None else _tariff.default_charges(area),
+                                       settings.get("consumer"))
+        if block is not None and not (charges.get("connection") or {}).get("components"):
+            charges["connection"] = proxy_connection(assumptions["grid"])
+        table, metadata = _tariff.charges_frame(charges, index)
         periods = table.get(_tariff.PERIOD_COLUMN)
-        areas[charges["area"]] = Area(charges["area"], charges, table[_tariff.FEE_COLUMN],
-                                      table.get(_tariff.OFFPEAK_COLUMN),
-                                      None if periods is None else periods.astype(object))
+        areas[area] = Area(area, metadata, table[_tariff.FEE_COLUMN], table.get(_tariff.OFFPEAK_COLUMN),
+                           None if periods is None else periods.astype(object))
+        hourly = metadata["hourly_fee"]
+        log.info(f"{area}: charged as {areas[area].charged_as}"
+                 + (f" ({metadata['consumer']}, from {metadata['source']}): {len(areas[area].regimes)} regimes, "
+                    f"{hourly['eur_per_mwh']} EUR/MWh on every imported MWh"
+                    + (f" and by period {hourly['eur_per_mwh_by_period']}" if hourly["eur_per_mwh_by_period"] else "")
+                    if block is not None else ", the grid block's fees"))
     return areas
+
+
+def check_workbook_unchanged(area: str, block: dict) -> None:
+    """Stop if the workbook `block` was written from is missing or has changed since."""
+    path = REPO_ROOT / block["source"]
+    if not path.exists() or hashlib.sha256(path.read_bytes()).hexdigest() != block.get("workbook_sha256"):
+        raise RuntimeError(f"{area}: {block['source']} is missing or has changed since its charges were written "
+                           f"into this scenario's overlay; rerun `python -m common.generate_inputs`")
+
+
+def proxy_connection(grid_cfg: dict) -> dict:
+    """The connection's costs as the `grid` block prices them: per MW, no fixed sum."""
+    capex = float(grid_cfg["connection_capex_eur_per_mw"])
+    return {"capex_eur_per_mw": capex, "capex_eur": 0.0,
+            "components": {"grid_connection_proxy": {"capex_eur_per_mw": capex, "capex_eur": 0.0}}}
 
 
 def _bound(value, default: float) -> float:
@@ -177,8 +223,8 @@ def apply_regime(n: pypsa.Network, meter: Meter, regime: dict, grid_cfg: dict) -
     """
     fee = meter.area.fee.reindex(n.snapshots)
     if fee.isna().any():
-        raise ValueError(f"{meter.area.area}'s charges parquet misses {int(fee.isna().sum())} of the "
-                         f"run's hours; it covers a different period")
+        raise ValueError(f"{meter.area.area}'s hourly charges miss {int(fee.isna().sum())} of the "
+                         f"run's hours; they were built on other hours")
     n.generators.at[meter.name, "capital_cost"] = (
         connection_annuity(grid_cfg, meter.wacc) * float(meter.area.charges["connection"]["capex_eur_per_mw"])
         + p_nom_capacity_eur_per_mw_per_year(meter, regime)
@@ -219,7 +265,7 @@ def p_nom_capacity_eur_per_mw_per_year(meter: Meter, regime: dict) -> float:
 def _order(meter: Meter) -> list[str]:
     order = meter.area.contracted_power_order
     if not order:
-        raise ValueError(f"{meter.area.area} charges power rates by period but its charges parquet has no "
+        raise ValueError(f"{meter.area.area} charges power rates by period but its charges have no "
                          f"{_tariff.CONTRACTED_POWER_ORDER}")
     return order
 
@@ -397,8 +443,8 @@ def run_periods(n: pypsa.Network, meter: Meter) -> pd.Series | None:
         return None
     periods = periods.reindex(n.snapshots)
     if periods.isna().any():
-        raise ValueError(f"{meter.area.area}'s charges parquet misses {int(periods.isna().sum())} of the "
-                         f"run's hours; it covers a different period")
+        raise ValueError(f"{meter.area.area}'s tariff periods miss {int(periods.isna().sum())} of the "
+                         f"run's hours; they were built on other hours")
     return periods
 
 
@@ -441,12 +487,12 @@ def offpeak_weights(n: pypsa.Network, meter: Meter) -> pd.Series:
     """Each of the run's hours' weight in the meter's area's off-peak share."""
     weights = meter.area.offpeak_weight
     if weights is None:
-        raise ValueError(f"{meter.area.area}'s charges parquet has no {_tariff.OFFPEAK_COLUMN!r} column, "
+        raise ValueError(f"{meter.area.area} has no off-peak calendar, "
                          f"but a regime of its tariff holds for an off-peak share")
     weights = weights.reindex(n.snapshots)
     if weights.isna().any():
-        raise ValueError(f"{meter.area.area}'s charges parquet misses {int(weights.isna().sum())} of the "
-                         f"run's hours; it covers a different period")
+        raise ValueError(f"{meter.area.area}'s off-peak weights miss {int(weights.isna().sum())} of the "
+                         f"run's hours; they were built on other hours")
     return weights
 
 
@@ -854,7 +900,9 @@ def record(n: pypsa.Network, meters: list[Meter], combo: dict[str, dict], tried:
     objective.
     """
     by_name = {meter.name: meter for meter in meters}
-    outcome = {"meters": {}, "consumption": {}, "candidates": tried}
+    # How each side's electricity was charged: on its own tariff or at the proxy fees.
+    charged_as = {side: areas[area].charged_as for side, area in (("origin", origin), ("destination", destination))}
+    outcome = {"charged_as": charged_as, "meters": {}, "consumption": {}, "candidates": tried}
     for name, regime in combo.items():
         meter = by_name[name]
         bill = _meter_outcome(n, meter, regime, grid_cfg)

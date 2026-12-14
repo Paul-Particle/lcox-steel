@@ -1,4 +1,4 @@
-"""A national run's electricity charges in the optimisation (scripts/solve/national_fees.py).
+"""A run's electricity charges in the optimisation (scripts/solve/national_fees.py).
 
 On small synthetic networks with the synthetic German tariff of
 test_electricity_charges, so no workbook and no download is needed. What
@@ -7,6 +7,8 @@ for the plant it built; the solved network's costs plus what the meta records
 come to that cost, and so to the report's total; the charge on consumption
 reaches RES-only runs and counts the MWh the report's electricity rows count.
 """
+
+import hashlib
 
 import numpy as np
 import pandas as pd
@@ -30,7 +32,7 @@ SOLVER = {"output_flag": False}
 
 
 def _area(name="DEU", consumer="iron_steel") -> national_fees.Area:
-    """The synthetic German tariff as a charges parquet would hold it."""
+    """The synthetic German tariff on the test's hours, as areas_from_assumptions builds it."""
     charges = {"area": name, "source": "test", "consumer": consumer, "national_terms": {},
                **_tariff._consumer_charges(GERMAN, consumer, "test")}
     table, metadata = _tariff.charges_frame(charges, INDEX)
@@ -59,7 +61,6 @@ def _solve(route="h2-dri-eaf", cf=None, price=PRICE, destination_price=None, are
 
     n, combo, tried = national_fees.solve_cheapest(n, "test", meters, grid_cfg, solve, extra)
     outcome = national_fees.record(n, meters, combo, tried, grid_cfg, areas, "DEU", "DEU", rates)
-    n.meta["electricity_charges"] = "national"
     n.meta["national_charges"] = outcome
     return n, outcome
 
@@ -81,7 +82,7 @@ def _network_costs(n) -> float:
     return total
 
 
-def test_the_charges_parquet_moves_only_what_every_regime_charges_alike():
+def test_the_hourly_charges_move_only_what_every_regime_charges_alike():
     """The surcharges above the first GWh are the same in every regime, so they
     are the hourly fee; the Arbeitspreis differs and stays in the regimes. A
     regime's rate on top of the fee is what it charged before the split."""
@@ -132,7 +133,7 @@ def test_the_report_totals_what_the_solve_minimised():
            "start_date": "20250301", "end_date": "20250302"}
     summary = extract_summary(n, "national", run, TEMPLATE)
     assert summary["total_annual_cost_meur"] * 1e6 == pytest.approx(_kept_total(n.meta["national_charges"]), rel=1e-9)
-    assert summary["electricity_charges"] == "national"
+    assert summary["origin_electricity_charges"] == summary["destination_electricity_charges"] == "national"
     assert summary["grid_tariff_regime"] == n.meta["national_charges"]["meters"]["grid_import"]["regime"]
     consumption = n.meta["national_charges"]["consumption"]["origin"]
     assert summary["cost_consumption_charges_meur"] * 1e6 == pytest.approx(consumption["eur_per_year"])
@@ -582,3 +583,81 @@ def test_a_grant_whose_eligible_part_stays_above_its_floor_is_taken_in_full():
     assert bill["floor_top_up_eur_per_year"] == 0
     assert _lines(bill)["fee"] == pytest.approx((1 - 0.6 * 0.85) * FEE * bill["energy_mwh_per_year"])
     _closes(n, outcome)
+
+
+def _workbook_block(tmp_path, connection: dict | None = None) -> dict:
+    """The synthetic German tariff as a scenario's overlay holds it, written from a
+    stand-in workbook file whose hash the solve checks."""
+    workbook = tmp_path / "DEU.xlsx"
+    workbook.write_bytes(b"stand-in for the DEU charges workbook")
+    consumer = _tariff._consumer_charges(GERMAN, "iron_steel", "test")
+    if connection is not None:
+        consumer["connection"] = connection
+    return {"area": "DEU", "source": str(workbook),
+            "workbook_sha256": hashlib.sha256(workbook.read_bytes()).hexdigest(),
+            "national_terms": {}, "offpeak_calendar": None, "peak_calendar": None, "period_calendar": None,
+            _tariff.CONTRACTED_POWER_ORDER: None, _tariff.UTILISATION_WINDOW: None,
+            "consumers": {"iron_steel": consumer}}
+
+
+def _assumptions(areas: dict) -> dict:
+    return {**TEMPLATE, "electricity_charges": {"consumer": "iron_steel", "areas": areas}}
+
+
+def test_an_area_in_the_overlay_is_charged_on_its_tariff_and_any_other_at_the_proxy_fees(tmp_path):
+    areas = national_fees.areas_from_assumptions(_assumptions({"DEU": _workbook_block(tmp_path)}),
+                                                 ["AUS", "DEU", "DEU"], INDEX)
+    assert list(areas) == ["AUS", "DEU"]
+    assert areas["DEU"].charged_as == "national"
+    assert len(areas["DEU"].regimes) == len(_area().regimes)
+    assert np.allclose(areas["DEU"].fee, _area().fee)
+    assert areas["AUS"].charged_as == "proxy"
+    assert areas["AUS"].regimes is None
+    assert areas["AUS"].consumption_eur_per_mwh == 0.0
+
+
+def test_a_workbook_without_connection_costs_is_charged_the_grid_block_s_per_mw(tmp_path):
+    no_connection = {"capex_eur_per_mw": 0, "capex_eur": 0, "components": {}}
+    block = _workbook_block(tmp_path, connection=no_connection)
+    area = national_fees.areas_from_assumptions(_assumptions({"DEU": block}), ["DEU"], INDEX)["DEU"]
+    assert area.charges["connection"]["capex_eur_per_mw"] == TEMPLATE["grid"]["connection_capex_eur_per_mw"]
+    assert area.charges["connection"]["capex_eur"] == 0
+
+
+def test_a_workbook_changed_since_its_charges_were_written_stops_the_run(tmp_path):
+    block = _workbook_block(tmp_path)
+    (tmp_path / "DEU.xlsx").write_bytes(b"the workbook, saved again with another rate")
+    with pytest.raises(RuntimeError, match=r"has changed since .* rerun `python -m common.generate_inputs`"):
+        national_fees.areas_from_assumptions(_assumptions({"DEU": block}), ["DEU"], INDEX)
+
+
+def test_the_report_says_how_each_side_was_charged(tmp_path):
+    """An export from AUS, which has no workbook, to DEU: the origin at the proxy
+    fees, the destination on DEU's tariff, as solve_network charges it."""
+    assumptions = _assumptions({"DEU": _workbook_block(tmp_path)})
+    destination_price = PRICE * 1.1
+    n = build_network("moe-eaf-export", assumptions, pd.DataFrame(index=INDEX), price_series=PRICE,
+                      transport_legs={"sea": 17_965}, destination_price=destination_price)
+    areas = national_fees.areas_from_assumptions(assumptions, ["AUS", "DEU"], n.snapshots)
+    wacc = TEMPLATE["finance"]["origin_wacc"]
+    meters = [national_fees.Meter("grid_import", areas["AUS"], PRICE, wacc),
+              national_fees.Meter("destination_supply", areas["DEU"], destination_price, wacc)]
+    rates = national_fees.consumption_rates(n, areas, "AUS", "DEU")
+
+    def solve(n, extra_functionality):
+        return n.optimize(solver_name="highs", solver_options=SOLVER, extra_functionality=extra_functionality)
+
+    n, combo, tried = national_fees.solve_cheapest(n, "test", meters, assumptions["grid"], solve,
+                                                   lambda n, snapshots: _tie_battery_inverter(n, snapshots))
+    n.meta["national_charges"] = national_fees.record(n, meters, combo, tried, assumptions["grid"], areas,
+                                                      "AUS", "DEU", rates)
+    assert list(combo) == ["destination_supply"]
+    run = {"run": "AUS-DEU", "origin": "AUS", "destination": "DEU", "route": "moe-eaf-export",
+           "start_date": "20250301", "end_date": "20250302"}
+    mix = pd.DataFrame({"price": PRICE, "gas": 100.0, "wind_onshore": 100.0}, index=INDEX)
+    summary = extract_summary(n, "export", run, assumptions, {"sea": 17_965}, mix,
+                              mix.assign(price=destination_price))
+    assert summary["origin_electricity_charges"] == "proxy"
+    assert summary["destination_electricity_charges"] == "national"
+    assert "grid_tariff_regime" not in summary
+    assert summary["destination_grid_tariff_regime"] == combo["destination_supply"]["name"]

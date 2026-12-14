@@ -321,12 +321,15 @@ REPORT_FIELDS = {
     "start_date": UNDEFINED,
     "end_date": UNDEFINED,
     **{variant_field(tech): UNDEFINED for tech in INPUT_TECHS},
-    # How the run's electricity was charged: `proxy`, the assumptions' generic
-    # `grid` fees, or `national`, each area's own charges from its workbook
-    # (scripts/solve/national_fees.py).
-    "electricity_charges": UNDEFINED,
-    # On a national run, which of the workbooks' consumers it was charged as
-    # (config `electricity_charges.consumer`): `iron_steel` unless asked otherwise.
+    # How the electricity of each side was charged: `national`, on its area's
+    # own tariff from its charges workbook, or `proxy`, at the assumptions'
+    # generic `grid` fees, for an area without one (scripts/solve/national_fees.py).
+    # A domestic run's two are the same area's.
+    "origin_electricity_charges": UNDEFINED,
+    "destination_electricity_charges": UNDEFINED,
+    # Where a connection is charged nationally, which of the workbooks' consumers
+    # it was charged as (assumptions `electricity_charges.consumer`): `iron_steel`
+    # unless the scenario names another.
     "electricity_consumer": UNDEFINED,
 
     # Annual system cost and the groups it is made of.
@@ -767,7 +770,7 @@ MORE_DECIMALS = tuple(field for field in REPORT_FIELDS
 # file, so everything below them is numbers and a reader can skip straight to it.
 IDENTITY_FIELDS = ("scenario", "run", "origin", "destination", "route", "start_date", "end_date",
                    *(variant_field(tech) for tech in INPUT_TECHS),
-                   "electricity_charges", "electricity_consumer",
+                   "origin_electricity_charges", "destination_electricity_charges", "electricity_consumer",
                    # Prose, not a measurement: everything outside this tuple is
                    # coerced to a number when a report is read back.
                    "emissions_basis", "emissions_unavailable_reason",

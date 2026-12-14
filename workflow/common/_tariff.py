@@ -93,9 +93,9 @@ Where the regimes come from, in the tariff sheet's terms:
   next to its flat €/MWh (`energy_by_period`), a discount scales them and a
   share of them is a rate by period too. Where a component's rates by period
   are the same in every regime (ESP's peajes energy rates), they go into the
-  parquet's hourly fee column, each hour at its period's rate; where a
+  hourly fee column, each hour at its period's rate; where a
   discount makes them differ (ESP's cargos energy rates), they stay in the
-  regimes and the solve prices each hour from the parquet's period column.
+  regimes and the solve prices each hour from the period column.
   A €/MW/yr row may name a period too (ESP's peajes and cargos power rates):
   it is charged on the power the plant contracts for that period, which the
   solve chooses (scripts/solve/national_fees.py, `add_contracted_power`). The
@@ -131,15 +131,12 @@ cached on its last save, so the workbook has to be saved by Excel.
 from __future__ import annotations
 
 import datetime
-import json
 import math
 from dataclasses import dataclass, field
 from pathlib import Path
 
 import numpy as np
 import pandas as pd
-import pyarrow as pa
-import pyarrow.parquet as pq
 
 # The values of the tariff sheet's `model_variable` column: what a row is
 # charged on.
@@ -1218,7 +1215,7 @@ def read_contracted_power_order(sheets: dict, source: str) -> list[str] | None:
 
 
 def build_charges(path: Path, area: str) -> dict:
-    """One area's charges as the dict written to resources/electricity_charges/{area}.yaml.
+    """One area's charges, as generate_inputs writes them into the overlays of its scenarios.
 
     One entry under `consumers` per consumer the tariff sheet's `consumer`
     column names (DEU: iron_steel and standard), each with what a plant charged as
@@ -1226,8 +1223,8 @@ def build_charges(path: Path, area: str) -> dict:
     buys grid power; `consumption`, the charge on every MWh the
     plant's processes draw; `connection`, the one-off cost of building the grid
     connection. A row with no consumer bills every one. Which consumer a run is
-    charged as is the config's `electricity_charges.consumer`, not the
-    workbook's: iron_steel, unless a run asks for another (see `for_consumer`).
+    charged as is the assumptions' `electricity_charges.consumer`, not the
+    workbook's: iron_steel, unless a scenario names another (see `for_consumer`).
     """
     source = str(path)
     tariff = read_workbook(path)
@@ -1301,7 +1298,7 @@ def build_charges(path: Path, area: str) -> dict:
 
 def default_charges(area: str) -> dict:
     """An area without a workbook: its grid and its connection are priced from
-    the config's `grid` block, and nothing is charged on consumption, whichever
+    the assumptions' proxy `grid` block, and nothing is charged on consumption, whichever
     consumer the run is charged as."""
     return {"area": area, "source": "config", "national_terms": {}, "offpeak_calendar": None,
             "peak_calendar": None, "period_calendar": None, CONTRACTED_POWER_ORDER: None,
@@ -1311,9 +1308,10 @@ def default_charges(area: str) -> dict:
 def for_consumer(charges: dict | None, consumer: str) -> dict | None:
     """An area's charges as one consumer pays them, as the solve and the report read them.
 
-    `charges` is one resources/electricity_charges/{area}.yaml; `consumer` the
-    config's `electricity_charges.consumer`. An area without a workbook charges
-    every consumer the same: the config's grid fees and nothing on consumption.
+    `charges` is one area's charges (`build_charges`, or `default_charges`);
+    `consumer` the assumptions' `electricity_charges.consumer`. An area without
+    a workbook charges every consumer the same: the proxy grid fees and nothing
+    on consumption.
     """
     if charges is None:
         return None
@@ -1334,27 +1332,21 @@ def for_consumer(charges: dict | None, consumer: str) -> dict | None:
     return {**flat, **charges["consumers"][consumer]}
 
 
-# -- The charges parquet: what a national run reads ---------------------------
+# -- The charges by hour: what the solve prices the grid import with ----------
 #
-# One file per area and period, resources/electricity_charges/{area}_{start}_{end}.parquet,
-# with everything the solve needs about the area's charges: what varies by hour
-# in a column, the rest as JSON in the parquet's Arrow schema metadata, as the
-# multi-site capacity-factor files keep their site coordinates (see
-# scripts/res_cf/d3_anchor_colo.py). The base time series are not copied: a
-# national run reads them unchanged, plus this file for each area it draws
-# electricity in.
+# Built at solve time on the run's own hours (charges_frame), from one
+# consumer's charges as the scenario's overlay holds them: what varies by hour
+# in a column, the rest beside it.
 
 # The column: €/MWh on every MWh imported over the grid, on top of the market
 # price, hour by hour.
 FEE_COLUMN = "fee_per_mwh"
 # The weight each hour's import counts at in the off-peak share (see
-# offpeak_weights); only in the file of an area whose workbook has a calendar.
+# offpeak_weights); only for an area whose workbook has a calendar.
 OFFPEAK_COLUMN = "offpeak_weight"
-# The tariff period each hour falls in (see period_labels); only in the file of
-# an area whose workbook has a periods sheet.
+# The tariff period each hour falls in (see period_labels); only for an area
+# whose workbook has a periods sheet.
 PERIOD_COLUMN = "period"
-# The metadata key holding the rest, as JSON.
-METADATA_KEY = b"electricity_charges"
 
 
 def _same(rates: list[float]) -> bool:
@@ -1443,8 +1435,8 @@ def _by_period_sum(components: dict) -> dict[str, float]:
 def hourly_by_period(rates: dict, periods: pd.Series | None, source: str = "") -> pd.Series:
     """A €/MWh by period as an hourly series, each hour at its period's rate (0 for a period not named).
 
-    `periods` is the period column of the charges parquet; a rate by period in
-    an area without one stops the rule rather than charge it in no hour.
+    `periods` is each hour's tariff period (`period_labels`); a rate by period in
+    an area without periods stops the run rather than charge it in no hour.
     """
     if not rates:
         return pd.Series(0.0, index=periods.index) if periods is not None else pd.Series(dtype=float)
@@ -1455,7 +1447,8 @@ def hourly_by_period(rates: dict, periods: pd.Series | None, source: str = "") -
 
 
 def charges_frame(charges: dict, index: pd.DatetimeIndex) -> tuple[pd.DataFrame, dict]:
-    """The charges parquet's table and its metadata, for one consumer's charges.
+    """One consumer's charges on the run's hours `index`: the hourly table the
+    solve prices the grid import with, and the charges it reads beside it.
 
     The fee is the same in every hour for DEU and FRA, whose tariffs charge no
     €/MWh by time of use; ESP's peajes energy rates differ by tariff period,
@@ -1488,19 +1481,3 @@ def charges_frame(charges: dict, index: pd.DatetimeIndex) -> tuple[pd.DataFrame,
                               else _num(rate))
                        for name, rate in hourly.items()}}}
     return table, metadata
-
-
-def write_charges_parquet(path: Path, table: pd.DataFrame, metadata: dict) -> None:
-    """Write the table with `metadata` as JSON under METADATA_KEY."""
-    arrow = pa.Table.from_pandas(table)
-    arrow = arrow.replace_schema_metadata({**(arrow.schema.metadata or {}),
-                                          METADATA_KEY: json.dumps(metadata).encode()})
-    pq.write_table(arrow, path)
-
-
-def read_charges_parquet(path: Path) -> tuple[pd.DataFrame, dict]:
-    """The hourly table (the fee, and the off-peak weights where the area has them) and the charges of one charges parquet."""
-    metadata = pq.read_schema(path).metadata or {}
-    if METADATA_KEY not in metadata:
-        raise ValueError(f"{path} has no {METADATA_KEY.decode()!r} metadata; it is not a charges parquet")
-    return pd.read_parquet(path), json.loads(metadata[METADATA_KEY])

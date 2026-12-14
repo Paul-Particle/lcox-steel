@@ -1201,10 +1201,13 @@ def extract_summary(
         **run,
         "total_annual_cost_meur": sum(breakdown.values()) / 1e6,
     }
-    # How the run's electricity was charged, and on a national run the regime
-    # each connection was billed under (see `_national_bill`). A network solved
-    # before the distinction was proxy.
-    summary["electricity_charges"] = n.meta.get("electricity_charges", "proxy")
+    # How each side's electricity was charged, and the regime each nationally
+    # charged connection was billed under (see `_national_bill`). A network
+    # solved before the sides were told apart says so for the run as a whole,
+    # and one solved before national charges existed was proxy.
+    charged_as = (n.meta.get("national_charges") or {}).get("charged_as") or {}
+    for side in ("origin", "destination"):
+        summary[f"{side}_electricity_charges"] = charged_as.get(side, n.meta.get("electricity_charges", "proxy"))
     for generator, prefix in (("grid_import", "grid"), ("destination_supply", "destination_grid")):
         bill = _national_bill(n, generator)
         if bill is not None:

@@ -361,7 +361,7 @@ def test_the_hour_that_spills_into_next_year_needs_no_holidays_of_its_own():
     assert _tariff.offpeak_weights(calendar, index).iloc[-1] == 0.5
 
 
-def test_the_charges_parquet_carries_the_hours_weights():
+def test_the_hourly_charges_carry_the_hours_weights():
     index = pd.date_range("2025-07-08", periods=24, freq="h")
     charges = {"area": "FRA", "source": "test", "offpeak_calendar": FRENCH_CALENDAR,
                **_tariff._consumer_charges(ANTICYCLICAL, "iron_steel", "test")}
@@ -657,7 +657,7 @@ def test_a_share_of_rates_by_period_is_a_rate_by_period():
 def test_rates_alike_in_every_regime_go_into_the_hourly_fee_by_period():
     """The peajes are the same in both regimes: the column charges each hour its
     period's peaje. The cargos differ (discounted in one), so they stay in the
-    regimes, by period, and the parquet says each hour's period."""
+    regimes, by period, and the hourly charges say each hour's period."""
     index = pd.date_range("2025-01-07", periods=24, freq="h")  # a Tuesday in January
     charges = {"area": "ESP", "source": "test", "period_calendar": SPANISH_CALENDAR,
                **_tariff._consumer_charges(SPANISH_FROM_10_GWH, "iron_steel", "test")}
