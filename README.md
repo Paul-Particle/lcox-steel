@@ -446,8 +446,9 @@ the machinery, not a study.
 
 ### From the input workbook
 
-`python -m common.generate_inputs [WORKBOOK] [--include-template] [--verbose]`
-reads the workbook's `assumptions_inputs` and `scenarios_clean` tabs and writes:
+`python -m common.generate_inputs [WORKBOOK] [--charges-dir DIR] [--include-template] [--verbose]`
+reads the workbook's `assumptions_inputs` and `scenarios_clean` tabs, and the
+electricity-charges workbooks in `data/electricity_charges/`, and writes:
 
 - the base assumptions are `config/.template.yaml` with every value the workbook
   holds replaced by the workbook's (in EUR; a USD row stops the generator);
@@ -460,11 +461,16 @@ reads the workbook's `assumptions_inputs` and `scenarios_clean` tabs and writes:
   fixed O&M, battery costs), then the overrides the row names. An override names a
   model key and gives it a number, a `±n%` change, or a sensitivity level or region
   by name (`{"finance.origin_wacc": "+30%", "res.solar.capex_eur_per_mw": "low"}`);
-- every line of a scenario carries its `electricity_charges`, `proxy` or
-  `national`, from the row's column of that name (see "Electricity charges"
-  below). A row that leaves it empty, or a workbook without the column, is
-  `proxy`. Name the two cases apart, as their results go to the scenario's
-  name: the convention is a `-proxy-charges` or `-national-charges` ending.
+- a scenario's overlay also carries the electricity charges of each area its
+  runs draw electricity in that has a charges workbook,
+  `data/electricity_charges/{area}.xlsx`, under `electricity_charges.areas`
+  (see "Electricity charges" below). A scenario column `electricity_charges`,
+  which once chose between proxy and national charges, stops the generator.
+
+After editing a charges workbook, run the generator again, as after editing the
+input workbook: it rewrites only the overlays of the scenarios in that area, so
+Snakemake reruns only their solves. A run whose overlay was written from an
+older version of a workbook stops and says so.
 
 It stops before writing anything if a row cannot be translated, listing each
 problem with the workbook rows that have it. A workbook row named as a model key
@@ -576,7 +582,11 @@ config overlay merged over `config/config.yaml`. That overlay holds the
 machine's solver options under `solving.options`, which is empty in
 `config/config.yaml`: without a machine profile, solves run HiGHS as released,
 with its defaults. Each machine keeps the options its own runs need, HiPO's
-included, and a profile folder may carry a `README.md` on why. Overlays exist
+included, and a profile folder may carry a `README.md` on why. Beside them,
+`solving.fallback_options` (empty in `config/config.yaml`: no second try) are
+the options a solve that stops short of an optimum ("Unknown", "Iteration
+limit") is run with once more before the run fails; `bennet-wsl` sets HiPO's
+defaults with crossover there. Overlays exist
 only there; a `--configfile` on the command line would replace the profile's.
 Keys of the default profile win over the machine's, so the two set different
 keys. A new machine is a copy of an existing folder.
@@ -737,8 +747,8 @@ market price it paid, weighted by the hours it drew in, which is below the
 market's yearly average because the furnace chooses cheap hours, and can be
 negative where it melted in hours the price was; b)
 `destination_grid_fee_eur_per_mwh`, the volumetric grid fee
-(`grid.fee_eur_per_mwh`, 0 in the template; on a national run, the area's
-per-MWh charges, see "Electricity charges" below); c)
+(`grid.fee_eur_per_mwh`, 0 in the template; in an area with a charges
+workbook, its per-MWh charges, see "Electricity charges" below); c)
 `destination_grid_connection_capex_eur_per_mwh_imported`, the connection's
 annualised capex; and d) `destination_grid_capacity_fee_eur_per_mwh_imported`,
 its yearly capacity fee per MW, both spread over the MWh it carried. c) and d)
@@ -753,24 +763,28 @@ origin's grid has the same set (`grid_price_eur_per_mwh`, `grid_fee_eur_per_mwh`
 destination's are blank on every route that makes its steel where it made its
 iron.
 
-**Electricity charges.** A run is charged in one of two ways, set per scenario
-by the scenario table's `electricity_charges` column:
+**Electricity charges.** Each area a run draws electricity in, the origin and,
+on an export, the destination, is charged in one of two ways:
 
-- `proxy`: the generic fees of the assumptions' `grid` block, a capacity fee per
-  MW, a volumetric fee per MWh and the connection capex. Every run before the
-  column existed was charged this way.
-- `national`: each area's own charges, from one workbook per country,
-  `data/electricity_charges/{area}.xlsx` (DEU so far). The rule
-  `build_electricity_charges` reads it into
-  `resources/electricity_charges/{area}.yaml`, and `build_national_charges`
-  writes what a run reads, one parquet per area and period,
-  `resources/electricity_charges/{area}_{start_date}_{end_date}.parquet`: the
-  €/MWh on every imported MWh in its column `fee_per_mwh`, hour by hour, and
-  everything else (the grid regimes, the charges on consumption, the
-  connection costs) as JSON in its metadata. The base time series are not
-  copied; a national run reads them unchanged plus this file for each area it
-  draws electricity in, the origin and, on an export, the destination. An area
-  without a workbook is charged as on a proxy run.
+- `national`, where the area has a charges workbook,
+  `data/electricity_charges/{area}.xlsx` (DEU, FRA, ESP): its own tariff.
+  `python -m common.generate_inputs` reads the workbook
+  (`workflow/common/_tariff.py`) and writes the area's charges into the
+  overlay of every scenario that draws electricity in it, under
+  `electricity_charges.areas.{area}`: the grid regimes, the charges on
+  consumption, the connection costs, and the calendars of the tariff periods,
+  off-peak and peak hours as rules, with the workbook's path and SHA-256. The
+  solve expands the calendars on the run's own hours
+  (scripts/solve/national_fees.py), and stops if the workbook has changed
+  since the overlay was written. A workbook that gives no connection costs is
+  charged the `grid` block's `connection_capex_eur_per_mw`.
+- `proxy`, for any other area (AUS, BRA, the NEM and Brazilian zones): the
+  generic fees of the assumptions' `grid` block, a capacity fee per MW, a
+  volumetric fee per MWh and the connection capex, and nothing on
+  consumption.
+
+The report says which each side was, as `origin_electricity_charges` and
+`destination_electricity_charges`; a domestic run's two are the same area's.
 
 The workbook's `model_variable` says what each charge is levied on:
 
@@ -779,8 +793,8 @@ The workbook's `model_variable` says what each charge is levied on:
   surcharges, metering, the §19 discount. Only a run that buys grid power pays
   them. The rule cuts them into regimes, linear pieces of the bill that each
   hold for a band of utilisation hours and annual energy; what every regime
-  charges alike (DEU: the surcharges above the first GWh) is the parquet's
-  `fee_per_mwh`. The solve runs once per regime, each an LP with that
+  charges alike (DEU: the surcharges above the first GWh) is charged on every
+  imported MWh, hour by hour, outside the regimes. The solve runs once per regime, each an LP with that
   regime's band as linear constraints, and keeps the cheapest
   (scripts/solve/national_fees.py): five solves for a domestic DEU grid run,
   twenty-five for an export with DEU at both ends. (A single MILP choosing the
@@ -800,7 +814,7 @@ The workbook's `model_variable` says what each charge is levied on:
   Strompreiskompensation, negative because they are subsidies; only the larger
   of the two is taken. They are paid on the electricity the plant's processes
   drew, own renewables included and battery and line losses not
-  (`el_users_gwh`), so a RES-only national run gets them too. They are part of
+  (`el_users_gwh`), so a RES-only run in such an area gets them too. They are part of
   the optimisation, and reported as the cost leaf `cost_consumption_charges`
   (and `cost_destination_consumption_charges` for the furnace of an export
   route).
@@ -823,18 +837,17 @@ A discount may hold only for a range of the plant's off-peak share
 (`offpeak_min`/`offpeak_max`, FRA's TURPE reduction for anti-cyclical sites).
 The workbook's `offpeak_periods` sheet weights every hour of the year in that
 share (FRA: the low season's off-peak hours at 1, the high season's at 0.5,
-the rest 0), and the parquet carries the weights as its column
-`offpeak_weight`. Both calendar sheets read their hours on the clock of the
+the rest 0), and the solve weights each of the run's hours by it. All
+calendar sheets read their hours on the clock of the
 `settings` sheet's `timezone`, with the `holidays` sheet's public holidays.
 
 Which rows bill the plant is the workbook's `consumer` column: a row names the
 consumer it applies to (DEU: `iron_steel` or `standard`), or none for every
-one. A national run is charged as `iron_steel` (config
-`electricity_charges.consumer`), and the report's `electricity_consumer` says
-which a run was. To price the same plant as a standard consumer, run it as
-one, in a checkout of its own as the results go to the same paths:
-
-    python -m snakemake <target> --config electricity_charges='{consumer: standard}'
+one. A run is charged as `iron_steel` (the assumptions'
+`electricity_charges.consumer`), and only that consumer's charges are written
+into the overlays; the report's `electricity_consumer` says which a run was. To
+price a scenario as a standard consumer, name it in the row's overrides,
+`{"electricity_charges.consumer": "standard"}`, under a scenario name of its own.
 
 `el_reduction_mwh_per_t_steel` is the electricity that turned ore into iron
 over the year, per tonne of steel produced, and `cost_electricity_reduction_eur_per_t_steel`
