@@ -333,6 +333,14 @@ grid:
   fee_eur_per_mw_per_year: 140_000
   fee_eur_per_mwh: 0.0
 
+electricity_charges:
+  # Each area's own charges, by area, from data/electricity_charges/{area}.xlsx,
+  # as an `iron_steel` plant pays them (NACE 24.10, basic iron and steel; the
+  # workbooks' `standard` rows are not read): generate_inputs writes them into
+  # the overlay of each scenario that draws electricity in the area. An area
+  # not listed is charged the proxy fees of the `grid` block above.
+  areas: {}
+
 transport:
   # Freight, charged per t and km with no capacity decision and no capex,
   # because ships and wagons are chartered rather than built.

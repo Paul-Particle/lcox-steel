@@ -61,6 +61,38 @@ def read_run_inputs(scenario_table: Path, scenario: str, run: str, timeseries: l
     return run_inputs
 
 
+# Links that move electricity rather than use it: a line's loss and what the
+# battery keeps are losses, not consumption.
+NOT_ELECTRICITY_USERS = ("HVDC", "battery")
+
+
+def electricity_draw_ports(n) -> list[tuple[str, int, str]]:
+    """Every port a link draws electricity on, as (link, port, bus).
+
+    A user is a process the plant runs on electricity: the electrolyser or a MOE
+    cell on bus0, as its input; a shaft's auxiliaries, the furnace's melt, the
+    H2 preheat on bus2 or bus3, alongside the conversion they exist for, with a
+    negative efficiency there. bus1 is a link's output and never a draw. The
+    lines and the battery are no users (NOT_ELECTRICITY_USERS).
+
+    The one place that decides what counts as consumption, read off the network
+    before the solve or after it: the charges on consumption in the solve
+    (scripts/solve/national_fees.py) and the report's electricity fields both
+    count these ports, so the two cannot count different MWh. A port's draw is
+    Link-p (p0) on bus0, and -efficiency{port} · p0 = p{port} on the others.
+    """
+    ports = [0] + [k for k in range(2, 10) if f"bus{k}" in n.links.columns]
+    draws = []
+    for link in n.links.index:
+        if n.links.at[link, "carrier"] in NOT_ELECTRICITY_USERS:
+            continue
+        for port in ports:
+            bus = n.links.at[link, f"bus{port}"]
+            if bus and n.buses.at[bus, "carrier"] == "AC":
+                draws.append((link, port, bus))
+    return draws
+
+
 def deep_merge(base: dict, overlay: dict) -> dict:
     """Recursively merge `overlay` into `base` (neither input mutated).
 

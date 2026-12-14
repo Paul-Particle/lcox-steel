@@ -34,6 +34,7 @@ import pyarrow.parquet as pq
 import pypsa
 from snakemake.script import Snakemake
 
+from scripts.solve import national_fees
 from scripts.solve._helpers_solve import find_transport_legs, read_run_inputs
 from scripts.solve.build_network import build_network, load_assumptions
 
@@ -181,6 +182,17 @@ def fail_if_highspy_rejects_solver_options(solver_options: dict) -> None:
                            f"C++ Redistributable, which HiPO needs (README, Setup)")
 
 
+# Conditions HiPO ends on when it stops short of an optimum without proving anything.
+STALLED_CONDITIONS = ("unknown", "iteration_limit")
+
+
+def build_highs_fallback_options(configured_options: dict, threads: int) -> dict:
+    """The options for a second try after a stall, with the rule's threads; empty when none are set."""
+    if not configured_options:
+        return {}
+    return build_highs_solver_options(configured_options, threads)
+
+
 def build_highs_solver_options(configured_options: dict, threads: int) -> dict:
     """The config's HiGHS options and the rule's threads, checked against the installed highspy."""
     solver_options = {**configured_options, "threads": threads}
@@ -294,13 +306,52 @@ def main(snakemake: Snakemake) -> None:
         sites=sites, demand_site=demand_site, transport_legs=transport_legs,
         destination_price=destination_price,
     )
+
+    # Each area's own charges where it has a charges workbook (the scenario's
+    # overlay holds them, see scripts/solve/national_fees.py), in place of the
+    # assumptions' proxy `grid` fees build_network priced the connections with;
+    # an area without one keeps those.
+    charge_areas = national_fees.areas_from_assumptions(
+        assumptions, (run_inputs["origin"], run_inputs["destination"]), n.snapshots)
+    sides = ((national_fees.GRID_IMPORT, run_inputs["origin"], price_series,
+              assumptions["finance"]["origin_wacc"]),
+             (national_fees.DESTINATION_SUPPLY, run_inputs["destination"], destination_price,
+              assumptions["finance"]["destination_wacc"]))
+    meters = [national_fees.Meter(name, charge_areas[area], price, wacc)
+              for name, area, price, wacc in sides if name in n.generators.index]
+    consumption_rates = national_fees.consumption_rates(
+        n, charge_areas, run_inputs["origin"], run_inputs["destination"])
+
+    def extra_functionality(n: pypsa.Network, snapshots) -> None:
+        _tie_battery_inverter(n, snapshots)
+        national_fees.add_consumption_charges(n, consumption_rates)
+
     log.info(f"optimising with HiGHS (snapshots={len(n.snapshots)})")
     solver_options = build_highs_solver_options(snakemake.config["solving"]["options"], snakemake.threads)
-    status, condition = n.optimize(solver_name="highs", solver_options=solver_options,
-                                   extra_functionality=_tie_battery_inverter)
-    # Anything short of an optimum exports zero capacities that read as the cheapest run.
-    if condition != "optimal":
-        raise RuntimeError(f"{run}: the solver ended with status {status!r}, condition {condition!r}")
+
+    fallback_options = build_highs_fallback_options(snakemake.config["solving"].get("fallback_options"),
+                                                    snakemake.threads)
+
+    def solve(n: pypsa.Network, extra) -> tuple[str, str]:
+        status, condition = n.optimize(solver_name="highs", solver_options=solver_options,
+                                       extra_functionality=extra)
+        # HiPO can stall a hair from the optimum; the same LP once more with the
+        # fallback options before the run counts as failed. Infeasible stays as is.
+        if condition in STALLED_CONDITIONS and fallback_options:
+            log.warning(f"{run}: HiPO ended {condition!r}; solving again with {fallback_options}")
+            status, condition = n.optimize(solver_name="highs", solver_options=fallback_options,
+                                           extra_functionality=extra)
+            log.info(f"{run}: the fallback ended with status {status!r}, condition {condition!r}")
+        return status, condition
+
+    # Once per combination of the grid connections' tariff regimes, and the
+    # cheapest kept (see national_fees): n from here on, which may be a copy. A
+    # run with no workbook area has one combination and solves once.
+    n, combo, tried = national_fees.solve_cheapest(
+        n, run, meters, assumptions["grid"], solve, extra_functionality)
+    n.meta["national_charges"] = national_fees.record(
+        n, meters, combo, tried, assumptions["grid"], charge_areas, run_inputs["origin"],
+        run_inputs["destination"], consumption_rates)
 
     battery_energy_mwh = n.stores.at["battery", "e_nom_opt"]
     inverter_mw = n.links.at["battery_charger", "p_nom_opt"]

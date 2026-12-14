@@ -25,6 +25,10 @@ scenarios: config/generated/scenarios.csv
 # solve stops if the installed highspy rejects any of them.
 solving:
   options: {}
+  # When a solve stops short of an optimum ("Unknown", "Iteration limit"), the
+  # same LP once more with these options, beside the rule's threads. Empty: no
+  # second try. A machine that solves with HiPO sets them in its overlay.
+  fallback_options: {}
 
 entsoe:
   # Per-(area, data_type) downloads are pulled on demand by the scenario tables;
