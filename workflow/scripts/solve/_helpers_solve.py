@@ -48,18 +48,10 @@ def read_run_inputs(scenario_table: Path, scenario: str, run: str, timeseries: l
     ).map(path_by_name))
     origin, destination = areas[0], areas[-1]
     grid_rows = rows[rows["tech"] == "grid"]
-    # How the run's electricity is charged: `proxy` or `national`, the same on
-    # every line (common/generate_inputs.py writes it from one workbook cell). A
-    # table written before the column existed charges every run as proxy.
-    charged_as = (list(dict.fromkeys(rows["electricity_charges"].fillna("proxy")))
-                  if "electricity_charges" in rows else ["proxy"])
-    if len(charged_as) != 1:
-        raise ValueError(f"{scenario}/{run}: its lines disagree on electricity_charges {charged_as}")
     run_inputs = {
         "rows": rows,
         "origin": origin,
         "destination": destination,
-        "electricity_charges": charged_as[0],
         "route": rows["route"].iloc[0],
         "cf_paths": list(rows.loc[rows["tech"] != "grid", "path"]),
         "grid_path": next(iter(grid_rows.loc[grid_rows["area"] == origin, "path"]), None),

@@ -196,18 +196,12 @@ def test_unknown_or_contradicting_terms_stop_the_build():
 
 
 
-def test_every_line_of_a_run_carries_how_its_electricity_is_charged():
-    """`proxy` where the workbook row leaves the column empty or has none, `national`
-    where it says so, on every series line of the run; any other word stops the build."""
-    scenarios, _ = build_from_rows({
-        "unset": {},
-        "empty": {"electricity_charges": None},
-        "national": {"electricity_charges": "national"},
-    })
-    charges = scenarios.groupby("scenario")["electricity_charges"].unique().map(list).to_dict()
-    assert charges == {"unset": ["proxy"], "empty": ["proxy"], "national": ["national"]}
-    with pytest.raises(ValueError, match="unknown electricity_charges 'nationl'"):
-        build_from_rows({"typo": {"electricity_charges": "nationl"}})
+def test_the_retired_electricity_charges_column_stops_the_build():
+    """Every area with a charges workbook is charged on its tariff, so a column
+    choosing proxy or national would be read as meaning something it does not."""
+    with pytest.raises(ValueError, match=r"retired columns 'electricity_charges' \(every run is charged"):
+        build_from_rows({"national": {"electricity_charges": "national"}})
+
 
 def _charges(area: str) -> dict:
     """An area's charges as read_charges_workbooks gives them, cut down to what the overlay test needs."""
