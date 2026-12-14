@@ -775,8 +775,8 @@ on an export, the destination, is charged in one of two ways:
   off-peak and peak hours as rules, with the workbook's path and SHA-256. The
   solve expands the calendars on the run's own hours
   (scripts/solve/national_fees.py), and stops if the workbook has changed
-  since the overlay was written. A workbook that gives no connection costs is
-  charged the `grid` block's `connection_capex_eur_per_mw`.
+  since the overlay was written. A workbook that gives no connection costs
+  stops the generator.
 - `proxy`, for any other area (AUS, BRA, the NEM and Brazilian zones): the
   generic fees of the assumptions' `grid` block, a capacity fee per MW, a
   volumetric fee per MWh and the connection capex, and nothing on

@@ -135,10 +135,9 @@ def areas_from_assumptions(assumptions: dict, area_names: Iterable[str], index: 
     An area under the assumptions' `electricity_charges.areas` (from the
     scenario's overlay, see common/generate_inputs.py) is charged on its own
     tariff, as `electricity_charges.consumer`; any other at the `grid` block's
-    proxy fees, with nothing on consumption (`_tariff.default_charges`). A
-    workbook that gives no connection costs is charged the `grid` block's per
-    MW. Stops if a workbook has changed since its charges were written, as the
-    run would be charged the old ones.
+    proxy fees, with nothing on consumption (`_tariff.default_charges`). Stops
+    if a workbook has changed since its charges were written, as the run would
+    be charged the old ones.
     """
     settings = assumptions.get("electricity_charges") or {}
     listed = settings.get("areas") or {}
@@ -149,8 +148,6 @@ def areas_from_assumptions(assumptions: dict, area_names: Iterable[str], index: 
             check_workbook_unchanged(area, block)
         charges = _tariff.for_consumer(block if block is not None else _tariff.default_charges(area),
                                        settings.get("consumer"))
-        if block is not None and not (charges.get("connection") or {}).get("components"):
-            charges["connection"] = proxy_connection(assumptions["grid"])
         table, metadata = _tariff.charges_frame(charges, index)
         periods = table.get(_tariff.PERIOD_COLUMN)
         areas[area] = Area(area, metadata, table[_tariff.FEE_COLUMN], table.get(_tariff.OFFPEAK_COLUMN),
@@ -170,13 +167,6 @@ def check_workbook_unchanged(area: str, block: dict) -> None:
     if not path.exists() or hashlib.sha256(path.read_bytes()).hexdigest() != block.get("workbook_sha256"):
         raise RuntimeError(f"{area}: {block['source']} is missing or has changed since its charges were written "
                            f"into this scenario's overlay; rerun `python -m common.generate_inputs`")
-
-
-def proxy_connection(grid_cfg: dict) -> dict:
-    """The connection's costs as the `grid` block prices them: per MW, no fixed sum."""
-    capex = float(grid_cfg["connection_capex_eur_per_mw"])
-    return {"capex_eur_per_mw": capex, "capex_eur": 0.0,
-            "components": {"grid_connection_proxy": {"capex_eur_per_mw": capex, "capex_eur": 0.0}}}
 
 
 def _bound(value, default: float) -> float:

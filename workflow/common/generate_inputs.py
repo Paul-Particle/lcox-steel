@@ -187,7 +187,8 @@ def read_charges_workbooks(charges_dir: Path, areas: dict) -> dict[str, dict]:
 
     Each carries its workbook's path, relative to the repository, and the
     workbook's SHA-256, by which the solve tells a workbook edited since from
-    the one its overlay was written from.
+    the one its overlay was written from. A workbook that gives no connection
+    costs stops the build.
     """
     charges = {}
     for path in sorted(charges_dir.glob("*.xlsx")):
@@ -197,6 +198,13 @@ def read_charges_workbooks(charges_dir: Path, areas: dict) -> dict[str, dict]:
         if area not in areas:
             raise ValueError(f"{path}: {area!r} is not an area of config.yaml's `areas`")
         block = _tariff.build_charges(path, area)
+        # Every workbook prices building the connection; without it a grid run
+        # would build one for free.
+        unconnected = sorted(consumer for consumer, own in block["consumers"].items()
+                             if not (own.get("connection") or {}).get("components"))
+        if unconnected:
+            raise ValueError(f"{path} gives no connection costs (no connection_capex_eur_per_mw or "
+                             f"connection_capex_eur row) for consumers {unconnected}")
         source = path.resolve()
         source = source.relative_to(REPO_ROOT) if source.is_relative_to(REPO_ROOT) else source
         charges[area] = {"area": area, "source": source.as_posix(),

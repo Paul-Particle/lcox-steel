@@ -585,14 +585,12 @@ def test_a_grant_whose_eligible_part_stays_above_its_floor_is_taken_in_full():
     _closes(n, outcome)
 
 
-def _workbook_block(tmp_path, connection: dict | None = None) -> dict:
+def _workbook_block(tmp_path) -> dict:
     """The synthetic German tariff as a scenario's overlay holds it, written from a
     stand-in workbook file whose hash the solve checks."""
     workbook = tmp_path / "DEU.xlsx"
     workbook.write_bytes(b"stand-in for the DEU charges workbook")
     consumer = _tariff._consumer_charges(GERMAN, "iron_steel", "test")
-    if connection is not None:
-        consumer["connection"] = connection
     return {"area": "DEU", "source": str(workbook),
             "workbook_sha256": hashlib.sha256(workbook.read_bytes()).hexdigest(),
             "national_terms": {}, "offpeak_calendar": None, "peak_calendar": None, "period_calendar": None,
@@ -614,14 +612,6 @@ def test_an_area_in_the_overlay_is_charged_on_its_tariff_and_any_other_at_the_pr
     assert areas["AUS"].charged_as == "proxy"
     assert areas["AUS"].regimes is None
     assert areas["AUS"].consumption_eur_per_mwh == 0.0
-
-
-def test_a_workbook_without_connection_costs_is_charged_the_grid_block_s_per_mw(tmp_path):
-    no_connection = {"capex_eur_per_mw": 0, "capex_eur": 0, "components": {}}
-    block = _workbook_block(tmp_path, connection=no_connection)
-    area = national_fees.areas_from_assumptions(_assumptions({"DEU": block}), ["DEU"], INDEX)["DEU"]
-    assert area.charges["connection"]["capex_eur_per_mw"] == TEMPLATE["grid"]["connection_capex_eur_per_mw"]
-    assert area.charges["connection"]["capex_eur"] == 0
 
 
 def test_a_workbook_changed_since_its_charges_were_written_stops_the_run(tmp_path):

@@ -363,6 +363,24 @@ def test_a_charges_workbook_for_an_area_the_config_does_not_know_stops_the_build
     assert not (outputs_in_tmp / "generated").exists()
 
 
+def test_a_charges_workbook_without_connection_costs_stops_the_build(outputs_in_tmp, monkeypatch):
+    """Every charges workbook prices building the connection, so one that gives
+    none is an error in the workbook, not a cue to fall back on the grid block."""
+    build_charges = generate_inputs._tariff.build_charges
+
+    def without_connection_costs(path, area):
+        charges = build_charges(path, area)
+        if area == "FRA":
+            for own in charges["consumers"].values():
+                own["connection"] = {"capex_eur_per_mw": 0.0, "capex_eur": 0.0, "components": {}}
+        return charges
+
+    monkeypatch.setattr(generate_inputs._tariff, "build_charges", without_connection_costs)
+    with pytest.raises(ValueError, match=r"FRA.xlsx gives no connection costs .* for consumers \['iron_steel', 'standard'\]"):
+        generate_inputs.main()
+    assert not (outputs_in_tmp / "generated").exists()
+
+
 def test_an_override_naming_a_sensitivity_row_takes_that_level():
     _, overlays = build_from_rows({"solar-low-gas-high": {"sensitivity_overrides_JSON": json.dumps({
         "res.solar.capex_eur_per_mw": "low", "natural_gas.price_eur_per_mwh": "high"})}})
