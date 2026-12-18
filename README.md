@@ -486,9 +486,11 @@ name keys the model does not have (`finance.default_wacc`, and
 `electrolyser.capex_usd_per_mw` switched to a `_low` row the workbook lacks). A
 note on `scenarios_clean!A1` says the same. The workbook as received, with
 those rows, is kept in `data/assumptions/as_received/`, which the generator does
-not read. In both copies, three unfilled rows carry the model's names:
-`grid.connection_financing_period`, `transmission.financing_period` and
-`transmission.capex_eur_per_mw_per_km`.
+not read. The workbook it reads gives the parts of the grid connection and of
+the lines from the renewables as rows of their own: `network.*` for the parts
+both sides use, `grid.*` for the grid side's alone and `transmission.*` for the
+lines from the renewables'; two unfilled rows carry the model's names,
+`grid.fee_eur_per_mw_per_year` and `grid.fee_eur_per_mwh`.
 
 The workbook it reads also takes the values that come from Steel IQ from
 v3.0.0 (Systemiq, `master_input_v3.0.0.xlsx`) where the workbook as received

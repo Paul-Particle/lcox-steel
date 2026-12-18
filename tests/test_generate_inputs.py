@@ -288,7 +288,7 @@ def test_a_row_named_as_a_model_key_is_read_as_it_and_a_sensitivity_takes_its_ba
 
 def test_a_placeholder_row_the_workbook_fills_in_stops_the_build(outputs_in_tmp, monkeypatch):
     """Its value would otherwise go unread while the template's stands in under the same warning."""
-    workbook = openpyxl.load_workbook(generate_inputs.DEFAULT_WORKBOOK)
+    workbook = openpyxl.load_workbook(generate_inputs.DEFAULT_WORKBOOK, data_only=True)
     fee_row = next(row for row in workbook[generate_inputs.INPUTS_SHEET].iter_rows(min_row=2)
                    if row[0].value == "grid.fee_eur_per_mwh")
     fee_row[1].value = 4.5
