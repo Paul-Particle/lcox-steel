@@ -775,11 +775,15 @@ on an export, the destination, is charged in one of two ways:
   off-peak and peak hours as rules, with the workbook's path and SHA-256. The
   solve expands the calendars on the run's own hours
   (scripts/solve/national_fees.py), and stops if the workbook has changed
-  since the overlay was written. A workbook that gives no connection costs
-  stops the generator.
+  since the overlay was written. Such an area's grid connection and the
+  lines from its renewables are built from the parts of the assumptions'
+  `network` and `transmission` blocks (see *The grid connection and the lines from the
+  renewables* below), so a workbook that still prices them
+  (`extension_capex`) stops the generator.
 - `proxy`, for any other area (AUS, BRA, the NEM and Brazilian zones): the
   generic fees of the assumptions' `grid` block, a capacity fee per MW, a
-  volumetric fee per MWh and the connection capex, and nothing on
+  volumetric fee per MWh and the connection capex per MW, a line from a RES
+  site at `transmission.capex_eur_per_mw_per_km`, and nothing on
   consumption.
 
 The report says which each side was, as `origin_electricity_charges` and
@@ -817,12 +821,15 @@ The workbook's `model_variable` says what each charge is levied on:
   the optimisation, and reported as the cost leaf `cost_consumption_charges`
   (and `cost_destination_consumption_charges` for the furnace of an export
   route).
-- *building the connection* (`connection_capex_eur_per_mw`,
-  `connection_capex_eur`): the Netzanschlusskosten and the Baukostenzuschuss,
-  annualised over `grid.connection_financing_period` at the side's WACC. The
-  part per MW replaces `grid.connection_capex_eur_per_mw`; the fixed sum is
-  a constant, as every grid run builds a connection. Both are in the cost leaf
-  `cost_grid_connection_capex`.
+- *charges for connecting* (`connection_capex_eur_per_mw`,
+  `connection_capex_eur`): what the tariff charges on top of the connection
+  itself, DEU's Baukostenzuschuss, annualised over
+  `network.financing_period` at the side's WACC. The part per MW is on the
+  connection's size; a fixed sum would be a constant, as every grid run builds
+  a connection. Both are in the cost leaf `cost_grid_connection_capex`.
+- *the covered share* (`covered_share`, applying to `connection_capex`): the
+  share of the grid side of the connection the tariff pays for, FRA's TURPE
+  30 %; the plant pays the rest. The lines from its renewables it pays in full.
 - *the import in the peak hours* (`peak_import_eur_per_mw_per_year`): FRA's
   `capacity_tax`, a rate on the plant's average import over the peak hours
   of the year's peak days. The workbook's `peak_periods` sheet gives the peak
@@ -853,6 +860,32 @@ workbook names under a `consumers:` level, write the scenario's consumer into
 its overlay in `generate_inputs`, and let a row's overrides name it
 (`{"electricity_charges.consumer": "standard"}`). Commit 99b2e32 did all of
 this.
+
+**The grid connection and the lines from the renewables.** In an area with a
+charges workbook (DEU, ESP, FRA) a plant's connection is built from its parts,
+the assumptions' `network`, `grid` and `transmission` blocks
+(`workflow/scripts/solve/connection.py`):
+per grid line, 2 bays at the TSO's substation, a 400 kV double circuit of
+`grid.line_length_km` and 2 incoming bays at the plant, as many as the
+peak import needs at one circuit's thermal rating (n-1); 400/110 kV
+transformers for the peak through the 400 kV busbar plus a spare, each with a
+bay at either voltage; per RES site a 110, 220 or 400 kV double circuit,
+whichever makes the plant cheapest, with 2 bays at the plant, a 220 kV line
+landing on pooled 220/110 kV transformers (n-1) and a 400 kV one on the 400 kV
+busbar; and a coupler bay per busbar voltage. Each part costs its annuity over
+`network.financing_period`, the grid side and the lines from the
+renewables alike, plus a yearly FOM share. An LP prices per MW, so the run is solved in two passes:
+every tariff regime with each part priced per MW over one unit's rating (a RES
+line as a 220 kV double circuit, `transmission.pass1_reference_kv`), the regimes
+compared with the whole units each solution needs in place of that price, and
+the cheapest solved once more with those units fixed. Their yearly cost, in no
+network cost, is in the network's `meta["connection"]`; the report puts the
+grid side in `cost_grid_connection_capex` (or
+`cost_destination_grid_connection_capex`) and the lines in
+`cost_transmission`, and counts the units (`grid_lines`,
+`transformers_400_110`, `{line}_line_kv`, ...). Any other area keeps the
+proxies, `grid.connection_capex_eur_per_mw` and
+`transmission.capex_eur_per_mw_per_km`, in one pass.
 
 `el_reduction_mwh_per_t_steel` is the electricity that turned ore into iron
 over the year, per tonne of steel produced, and `cost_electricity_reduction_eur_per_t_steel`

@@ -26,7 +26,7 @@ Method
   Top `n_candidates` (from the variant wildcard, e.g. anchor-colo-n3) kept
   per tech.
 - No distance term in the score — PyPSA prices transmission by distance
-  separately (candidate → anchor HVDC links in multi-site mode), so this
+  separately (candidate → anchor AC lines in multi-site mode), so this
   would double-count. Radius is a pre-filter/hard feasibility cutoff only.
 - Offshore: if no valid cell within radius, the tech is simply absent from
   the output (no zero-CF placeholder, no fallback to nearest-overall — see

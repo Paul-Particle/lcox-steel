@@ -42,8 +42,10 @@ from common._report_schema import (
     variant_field,
     write_report_file,
 )
+from scripts.solve import connection
 from scripts.solve._helpers_solve import (
-    annuity_factor, deep_merge, electricity_draw_ports, find_transport_legs, mean_year_hours, read_run_inputs,
+    CONNECTION_CARRIERS, LINE_CARRIER, annuity_factor, deep_merge, electricity_draw_ports, find_transport_legs,
+    mean_year_hours, read_run_inputs, supply_chain,
 )
 
 log = logging.getLogger(__name__)
@@ -217,8 +219,9 @@ def _emissions_breakdown(
     no step: whichever shaft burned it, it is `sources["gas"]` alone, so no step
     holds both scopes. `electricity_mwh` and `electricity_t` are each user's
     draw and the emissions of that draw alone. `losses_mwh` is the electricity
-    the round trip and the lines took, which no user drew. `sources` splits the
-    total into electricity and gas.
+    the round trip and the home lines and transformers took, which no user drew,
+    and `destination_losses_mwh` what an export furnace's connection took abroad.
+    `sources` splits the total into electricity and gas.
 
     `freight_by_leg` is what delivering the output emitted, and is no part of
     `by_step` or `sources`: the boundary is the plant, and how far a customer
@@ -262,9 +265,11 @@ def _emissions_breakdown(
     store_e = n.stores_t.e.reindex(columns=n.stores.index, fill_value=0.0)
 
     # The destination is found by who feeds it rather than by name, so the bus
-    # can be renamed in build_network without breaking the report.
-    destination_bus = (n.generators.at["destination_supply", "bus"]
-                       if "destination_supply" in n.generators.index else None)
+    # can be renamed in build_network without breaking the report: the buses its
+    # connection's power passes through, its furnace's busbar last.
+    destination_buses = (supply_chain(n, "destination_supply")
+                         if "destination_supply" in n.generators.index else [])
+    destination_bus = destination_buses[-1] if destination_buses else None
     if destination_bus is not None and destination_mix is None:
         raise ValueError(
             f"this run melts its iron in {destination_area}, but no market series for "
@@ -302,7 +307,7 @@ def _emissions_breakdown(
 
     # What a MWh on the producing area's electricity buses carried, hour by hour:
     # its own generation at the carriers' factors, its imports at the grid's.
-    home_buses = set(n.buses.index[n.buses.carrier == "AC"]) - {destination_bus}
+    home_buses = set(n.buses.index[n.buses.carrier == "AC"]) - set(destination_buses)
     home_gens = n.generators.index[n.generators.bus.isin(home_buses)]
     generated = generator_p[home_gens].sum(axis=1)
     carried = pd.Series(0.0, index=n.snapshots)
@@ -406,14 +411,23 @@ def _emissions_breakdown(
         emissions["battery_losses"] = storage_lost_t * annual
         electricity_t += emissions["battery_losses"]
         losses_mwh += float((charged - discharged).sum()) * annual
-    hvdc = list(n.links.index[n.links.carrier == "HVDC"])
-    if hvdc:
-        lost_hourly = link_p0[hvdc].sum(axis=1) + link_p1[hvdc].sum(axis=1)
-        emissions["transmission_losses"] = (
-            float((lost_hourly * home_intensity).sum()) * annual
-        )
+    # The lines' and the transformers' at the system they are in: the furnace's
+    # connection abroad at the destination's, every other at home. Only the
+    # home ones are MWh the home system generated and nobody drew.
+    lines = n.links[n.links.carrier.isin(CONNECTION_CARRIERS)]
+    abroad = list(lines.index[lines.bus0.isin(destination_buses)])
+    at_home = [link for link in lines.index if link not in abroad]
+    destination_losses_mwh = destination_losses_t = 0.0
+    if len(lines):
+        home_lost = link_p0[at_home].sum(axis=1) + link_p1[at_home].sum(axis=1)
+        abroad_lost = link_p0[abroad].sum(axis=1) + link_p1[abroad].sum(axis=1)
+        destination_losses_t = (float((abroad_lost * destination_intensity).sum()) * annual
+                                if abroad else 0.0)
+        emissions["transmission_losses"] = (float((home_lost * home_intensity).sum()) * annual
+                                            + destination_losses_t)
         electricity_t += emissions["transmission_losses"]
-        losses_mwh += float(lost_hourly.sum()) * annual
+        losses_mwh += float(home_lost.sum()) * annual
+        destination_losses_mwh = float(abroad_lost.sum()) * annual
 
     if unavailable:
         # What each user drew, and what the losses took, are known whatever the
@@ -425,13 +439,15 @@ def _emissions_breakdown(
         nan = float("nan")
         emissions = {step: nan for step in emissions}
         electricity_by_user = {user: nan for user in electricity_by_user}
-        electricity_t = gas_t = nan
+        electricity_t = gas_t = destination_losses_t = nan
 
     return {
         "by_step": emissions,
         "electricity_mwh": electricity_mwh,
         "electricity_t": electricity_by_user,
         "losses_mwh": losses_mwh,
+        "destination_losses_mwh": destination_losses_mwh,
+        "destination_losses_t": destination_losses_t,
         "sources": {"electricity": electricity_t, "gas": gas_t},
         "freight_by_leg": freight_by_leg,
         "unavailable": unavailable,
@@ -505,11 +521,65 @@ def _consumption_charge(n: pypsa.Network, side: str) -> float:
     return float((consumption.get(side) or {}).get("eur_per_year") or 0.0)
 
 
-def _connection_rates(n: pypsa.Network, generator: str, grid_cfg: dict, wacc: float) -> tuple[float, float]:
-    """A connection's (annualised capex, capacity charge), € per MW and year, as it was priced."""
+def _physical_connection(n: pypsa.Network, side: str) -> dict[str, float]:
+    """What a plant's connection cost a year, by side, where it was built from its
+    parts (scripts/solve/connection.py): `grid`, its grid lines, 400/110 kV
+    transformers and couplers, less what the tariff covers, and `res`, the lines
+    from its renewables and what they land on. A proxy plant's `res` is its lines.
+
+    `side` is the plant's: `origin`, or `destination` for an export's furnace.
+    What the solve priced per MW is on the links; the whole units the cheapest
+    regime was solved again with are in n.meta, on no link.
+    """
+    plant = next((plant for plant in connection.plants_of(n) if plant.side == side), None)
+    if plant is None:
+        return {"grid": 0.0, "res": 0.0}
+    links = {"grid": [plant.grid_line, plant.transformer("400_110")],
+             "res": [*connection.res_lines(n, plant), plant.transformer("220_110")]}
+    whole = connection.whole_units_eur_per_year(n, side)
+
+    def capital(names: list[str]) -> float:
+        names = [name for name in names if name in n.links.index and bool(n.links.at[name, "p_nom_extendable"])]
+        return float((n.links.loc[names, "capital_cost"] * n.links.loc[names, "p_nom_opt"]).sum())
+    return {key: capital(names) + whole[key] for key, names in links.items()}
+
+
+def _connection_units(n: pypsa.Network) -> dict:
+    """The whole units each plant's connection was solved with, where built from
+    its parts (scripts/solve/connection.py), as report fields: the grid lines,
+    transformers, busbar couplers and bays, each line from a RES site's voltage
+    and count, and the cheapest regime's objective before and after."""
+    meta = n.meta.get("connection") or {}
+    fields = {}
+    for side, plan in (meta.get("plants_built") or {}).items():
+        prefix = "destination_" if side == "destination" else ""
+        fields[f"{prefix}grid_lines"] = plan["grid_lines"]
+        fields[f"{prefix}transformers_400_110"] = plan["transformers_400_110"]
+        if side == "origin":
+            fields["transformers_220_110"] = plan["transformers_220_110"]
+        fields[f"{prefix}busbar_couplers"] = plan["couplers"]
+        fields[f"{prefix}tso_bays"] = plan["tso_bays"]
+        for kv, count in plan["plant_bays"].items():
+            if side == "origin" or kv != "220":
+                fields[f"{prefix}plant_bays_{kv}kv"] = count
+        for link, entry in plan["lines"].items():
+            fields[f"{field_stem(link)}_line_kv"] = entry["kv"]
+            fields[f"{field_stem(link)}_lines"] = entry["lines"]
+    if "pass2_objective_eur_per_year" in meta:
+        for key in ("pass1_objective", "pass2_objective", "whole_units", "pass1_linear"):
+            fields[f"connection_{key}_meur"] = meta[f"{key}_eur_per_year"] / 1e6
+    return fields
+
+
+def _connection_rates(n: pypsa.Network, generator: str, assumptions: dict, wacc: float) -> tuple[float, float]:
+    """A grid connection's (annualised capex, capacity charge), € per MW and year,
+    as its generator was priced: at the proxy `grid` rates, or a national run's
+    tariff regime's."""
     bill = _national_bill(n, generator)
     if bill is None:
-        return (annuity_factor(wacc, grid_cfg["connection_financing_period"]) * grid_cfg["connection_capex_eur_per_mw"],
+        grid_cfg = assumptions["grid"]
+        return (annuity_factor(wacc, assumptions["network"]["financing_period"])
+                * grid_cfg["connection_capex_eur_per_mw"],
                 float(grid_cfg["fee_eur_per_mw_per_year"]))
     connection = bill["connection"]
     return (float(connection["annuity_factor"]) * float(connection["capex_eur_per_mw"]),
@@ -560,7 +630,9 @@ def _cost_breakdown(n: pypsa.Network) -> dict[str, float]:
         ) * annual_scale
 
     grid_capital = gen_capital("grid_import")
-    hvdc = list(n.links.index[n.links.carrier == "HVDC"])
+    # Each plant's connection where built from its parts: the grid side with
+    # its grid, the lines from the renewables as transmission.
+    origin, destination = _physical_connection(n, "origin"), _physical_connection(n, "destination")
 
     return {
         "res": float((gens.loc[res_idx, "capital_cost"] * gens.loc[res_idx, "p_nom_opt"]).sum()),
@@ -580,7 +652,8 @@ def _cost_breakdown(n: pypsa.Network) -> dict[str, float]:
             n.generators_t.p,
             n.generators_t.marginal_cost,
         ) * annual_scale
-        + sum(_outside_network(n, "grid_import")),
+        + sum(_outside_network(n, "grid_import"))
+        + origin["grid"],
         # Gas bill incl. any carbon price (both live on the gas_supply
         # generator's marginal cost).
         "gas": gen_marginal("gas_supply"),
@@ -596,7 +669,7 @@ def _cost_breakdown(n: pypsa.Network) -> dict[str, float]:
         # keeps its own name.
         "iron_or_hbi_store": store_capital("iron_store"),
         "steel_store": store_capital("steel_store"),
-        "transmission": link_capital(hvdc),
+        "transmission": origin["res"],
         # Freight has no capex — the whole bill is the per-t-km charge. Only
         # one of the two links ever exists: an export route ships its iron, and
         # every other route ships its steel, if it delivers at all.
@@ -605,7 +678,8 @@ def _cost_breakdown(n: pypsa.Network) -> dict[str, float]:
         # export run shows what it pays at each end.
         "destination_electricity": (gen_capital("destination_supply")
                               + gen_marginal("destination_supply")
-                              + sum(_outside_network(n, "destination_supply"))),
+                              + sum(_outside_network(n, "destination_supply"))
+                              + sum(destination.values())),
         # What a national run's area charged on the electricity the plant's
         # processes drew, from the grid or its own renewables: negative where a
         # subsidy (DEU's Strompreiskompensation). The origin's users, and on an
@@ -801,16 +875,22 @@ def _leaf_breakdown(
     # `_national_bill`) says what its fees came to: everything it billed but the
     # capacity charge is the `fee` leaf, the per-MWh rates (the hourly fee
     # column, the regime's own rate) and the regime's fixed €/yr; the
-    # connection's fixed one-off sum is connection capex.
-    def split_connection(generator: str, wacc: float, group_total: float, prefix: str) -> None:
+    # connection's fixed one-off sum is connection capex. So is a connection
+    # built from its parts, its grid line, transformers and couplers
+    # (`_physical_connection`).
+    def split_connection(generator: str, wacc: float, group_total: float, prefix: str, side: str) -> None:
         connection = generator_capital(generator)
         fixed, lump_sum, contracted = _outside_network(n, generator)
+        # The origin's lines from its renewables are transmission; an export
+        # furnace's connection has none, so all of it is its grid's.
+        parts = _physical_connection(n, side)
+        physical = parts["grid"] if side == "origin" else sum(parts.values())
         if connection:
-            annual_capex, yearly_fee = _connection_rates(n, generator, grid_cfg, wacc)
+            annual_capex, yearly_fee = _connection_rates(n, generator, assumptions, wacc)
             fee_share = yearly_fee / (annual_capex + yearly_fee) if (annual_capex + yearly_fee) else 0.0
             leaves[f"{prefix}_capacity_fee"] = connection * fee_share
             leaves[f"{prefix}_connection_capex"] = connection * (1.0 - fee_share)
-        leaves[f"{prefix}_connection_capex"] += lump_sum
+        leaves[f"{prefix}_connection_capex"] += lump_sum + physical
         # ESP's power rates on what was contracted below P6 are capacity fees too.
         leaves[f"{prefix}_capacity_fee"] += contracted
         bill = _national_bill(n, generator)
@@ -822,11 +902,12 @@ def _leaf_breakdown(
             mwh = (float(n.generators_t.p[generator].sum()) * annual_scale
                    if generator in n.generators.index else 0.0)
             leaves[f"{prefix}_fee"] = mwh * float(grid_cfg["fee_eur_per_mwh"]) + fixed
-        leaves[f"{prefix}_market"] = (group_total - connection - lump_sum - contracted - leaves[f"{prefix}_fee"])
+        leaves[f"{prefix}_market"] = (group_total - connection - lump_sum - physical - contracted
+                                      - leaves[f"{prefix}_fee"])
 
-    split_connection("grid_import", origin_wacc, breakdown["grid"], "grid")
+    split_connection("grid_import", origin_wacc, breakdown["grid"], "grid", "origin")
     split_connection("destination_supply", assumptions["finance"]["destination_wacc"],
-                     breakdown["destination_electricity"], "destination_grid")
+                     breakdown["destination_electricity"], "destination_grid", "destination")
 
     # -- what is already as fine as the model cuts it
     for group in ("transmission", "iron_or_hbi_store", "steel_store", "transport",
@@ -1126,14 +1207,14 @@ def _iron_produced_t(n: pypsa.Network) -> float:
     return float(sum(-n.links_t.p1[link].sum() for link in ORE_LINKS if link in n.links.index))
 
 
-def _capacity_fee_share(n: pypsa.Network, generator: str, grid_cfg: dict, wacc: float) -> float:
+def _capacity_fee_share(n: pypsa.Network, generator: str, assumptions: dict, wacc: float) -> float:
     """The yearly capacity fee's share of a grid connection's yearly cost per MW.
 
     A connection's `capital_cost` is its annuitised capex plus the fee per MW and
     year, so the share carries over to whatever size the solve built. At the
     assumptions' rates, or a national run's tariff regime's (`_connection_rates`).
     """
-    annual_capex, yearly_fee = _connection_rates(n, generator, grid_cfg, wacc)
+    annual_capex, yearly_fee = _connection_rates(n, generator, assumptions, wacc)
     return yearly_fee / (annual_capex + yearly_fee) if (annual_capex + yearly_fee) else 0.0
 
 
@@ -1291,6 +1372,9 @@ def extract_summary(
             grid_conn += lump_sum + contracted
             grid_energy += fixed
             grid_mwh = float(n.generators_t.p["grid_import"].sum()) * annual_scale
+        # A connection built from its parts: its grid line, transformers and couplers.
+        grid_physical = _physical_connection(n, "origin")["grid"]
+        grid_conn += grid_physical
 
         components = {
             **{f"lcoe_{field_stem(tech)}": _res_cost(tech) for tech in RES_TECHS},
@@ -1354,11 +1438,14 @@ def extract_summary(
             if grid_conn > 0:
                 summary["grid_connection_eur_per_mwh_imported"] = grid_conn / grid_mwh
                 # Its two halves, as the cost leaves split it: the capital and the
-                # capacity fee per MW and year.
-                share = _capacity_fee_share(n, "grid_import", assumptions["grid"],
+                # capacity fee per MW and year. The parts it was built from are
+                # capital alone.
+                share = _capacity_fee_share(n, "grid_import", assumptions,
                                             assumptions["finance"]["origin_wacc"])
-                summary["grid_connection_capex_eur_per_mwh_imported"] = grid_conn * (1 - share) / grid_mwh
-                summary["grid_capacity_fee_eur_per_mwh_imported"] = grid_conn * share / grid_mwh
+                charged = grid_conn - grid_physical
+                summary["grid_connection_capex_eur_per_mwh_imported"] = (
+                    (charged * (1 - share) + grid_physical) / grid_mwh)
+                summary["grid_capacity_fee_eur_per_mwh_imported"] = charged * share / grid_mwh
 
     # What the destination furnace paid for its power, market price only and on
     # the same footing as `grid_price_eur_per_mwh`: its bill over the MWh it
@@ -1382,12 +1469,15 @@ def extract_summary(
             connection = (float(n.generators.at["destination_supply", "capital_cost"]
                                 * n.generators.at["destination_supply", "p_nom_opt"])
                           if bool(n.generators.at["destination_supply", "p_nom_extendable"]) else 0.0)
+            # And where built from its parts, its grid line, transformers and
+            # couplers, which are capital alone.
+            physical = sum(_physical_connection(n, "destination").values())
             summary["destination_grid_connection_eur_per_mwh_imported"] = (
-                connection / (destination_mwh * annual_scale))
-            share = _capacity_fee_share(n, "destination_supply", assumptions["grid"],
+                (connection + physical) / (destination_mwh * annual_scale))
+            share = _capacity_fee_share(n, "destination_supply", assumptions,
                                         assumptions["finance"]["destination_wacc"])
             summary["destination_grid_connection_capex_eur_per_mwh_imported"] = (
-                connection * (1 - share) / (destination_mwh * annual_scale))
+                (connection * (1 - share) + physical) / (destination_mwh * annual_scale))
             summary["destination_grid_capacity_fee_eur_per_mwh_imported"] = (
                 connection * share / (destination_mwh * annual_scale))
             summary["destination_grid_total_eur_per_mwh_imported"] = (
@@ -1541,11 +1631,13 @@ def extract_summary(
         else:
             summary["electrolyser_utilization"] = float("nan")
 
-    # Multi-site only: one column per HVDC link capacity, and per-tech built
-    # capacity summed across candidate sites. What the links cost is
-    # `cost_transmission_meur`, with the other cost groups.
-    for link in n.links.index[n.links.carrier == "HVDC"]:
+    # Multi-site only: one column per line from a RES site, its capacity and
+    # length, and per-tech built capacity summed across candidate sites. What
+    # the lines cost is `cost_transmission_meur`, with the other cost groups.
+    for link in n.links.index[n.links.carrier == LINE_CARRIER]:
         summary[f"{field_stem(link)}_gw_opt"] = n.links.at[link, "p_nom_opt"] / 1e3
+        summary[f"{field_stem(link)}_km"] = float(n.links.at[link, "length"])
+    summary.update(_connection_units(n))
 
     # A run offered several candidate sites names a generator per site, so no
     # single `{tech}_gw_opt` says what that tech built and the total is reported
@@ -1622,7 +1714,9 @@ def extract_summary(
     iron_mwh = drawn_mwh["reduction"] + drawn_mwh["electrolyser"]
     origin_mwh = sum(drawn_mwh.values())
     iron_share = iron_mwh / origin_mwh if origin_mwh > 0 else 0.0
-    losses_t = emissions.get("battery_losses", 0.0) + emissions.get("transmission_losses", 0.0)
+    # The origin's losses: an export furnace's connection lost its part abroad.
+    losses_t = (emissions.get("battery_losses", 0.0) + emissions.get("transmission_losses", 0.0)
+                - emitted["destination_losses_t"])
     summary["emissions_scope2_ironmaking_t_co2_per_t_steel"] = (
         emissions.get("reduction", 0.0) + emissions.get("electrolyser", 0.0)
         + losses_t * iron_share
@@ -1653,7 +1747,8 @@ def extract_summary(
     # that separates a user chasing cheap renewable hours from one running flat.
     # The losses are on both sides of the system average: they emitted, and they
     # were MWh the system drew, so a user can sit either side of it.
-    total_el_mwh = sum(electricity_mwh.values()) + emitted["losses_mwh"]
+    all_losses_mwh = emitted["losses_mwh"] + emitted["destination_losses_mwh"]
+    total_el_mwh = sum(electricity_mwh.values()) + all_losses_mwh
     if total_el_mwh > 0:
         summary["emissions_scope2_kg_co2_per_mwh_el"] = (
             sources["electricity"] * 1e3 / total_el_mwh
@@ -1674,7 +1769,7 @@ def extract_summary(
             )
     # And what nobody drew, so the draws above account for the whole of what was
     # generated rather than most of it.
-    summary["el_losses_gwh"] = emitted["losses_mwh"] / 1e3
+    summary["el_losses_gwh"] = all_losses_mwh / 1e3
 
     # The cost groups cut as finely as the model allows — the two taxonomies the
     # cost-breakdown page plots. Last, because it reads each user's electricity

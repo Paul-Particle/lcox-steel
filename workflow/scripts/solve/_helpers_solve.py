@@ -61,9 +61,32 @@ def read_run_inputs(scenario_table: Path, scenario: str, run: str, timeseries: l
     return run_inputs
 
 
-# Links that move electricity rather than use it: a line's loss and what the
-# battery keeps are losses, not consumption.
-NOT_ELECTRICITY_USERS = ("HVDC", "battery")
+# The links of a plant's connection (scripts/solve/connection.py): the AC lines
+# from its renewables, the line from the TSO's substation, and the transformers
+# between its busbars.
+LINE_CARRIER, GRID_LINE_CARRIER, TRANSFORMER_CARRIER = "AC line", "grid line", "transformer"
+CONNECTION_CARRIERS = (LINE_CARRIER, GRID_LINE_CARRIER, TRANSFORMER_CARRIER)
+# Links that move electricity rather than use it: a line's or a transformer's
+# loss and what the battery keeps are losses, not consumption.
+NOT_ELECTRICITY_USERS = (*CONNECTION_CARRIERS, "battery")
+
+
+def supply_chain(n, generator: str) -> list[str]:
+    """The buses a grid connection's power passes through, the generator's own first
+    and the plant's busbar, which the plant draws on, last.
+
+    Where the connection is built from its parts, the TSO's substation, the 400 kV
+    busbar and the plant's 110 kV busbar, along the grid line and the 400/110 kV
+    transformers; elsewhere the generator sits on the plant's busbar itself.
+    """
+    buses = [n.generators.at[generator, "bus"]]
+    grid_side = n.links[n.links.carrier.isin((GRID_LINE_CARRIER, TRANSFORMER_CARRIER))]
+    while len(buses) <= len(grid_side):
+        onward = grid_side.index[grid_side.bus0 == buses[-1]]
+        if len(onward) == 0:
+            break
+        buses.append(grid_side.at[onward[0], "bus1"])
+    return buses
 
 
 def electricity_draw_ports(n) -> list[tuple[str, int, str]]:

@@ -68,7 +68,8 @@ import pandas as pd
 import pypsa
 import yaml
 
-from scripts.solve._helpers_solve import annuity_factor, deep_merge, haversine_km, mean_year_hours
+from scripts.solve import connection
+from scripts.solve._helpers_solve import annuity_factor, deep_merge, mean_year_hours
 
 from common._constants import H2_LHV_KWH_PER_KG, HOURS_PER_YEAR
 
@@ -177,6 +178,8 @@ def build_network(
     demand_site: str | None = None,
     transport_legs: dict | None = None,
     destination_price: pd.Series | None = None,
+    origin_area: str | None = None,
+    destination_area: str | None = None,
 ) -> pypsa.Network:
     """Build (but do not solve) the PyPSA network for one scenario.
 
@@ -186,13 +189,20 @@ def build_network(
     €/MWh grid price on the same index, which adds a grid-import generator
     (with connection charges from `assumptions["grid"]`) when present.
 
+    `origin_area` and `destination_area` name where the plant and, on an
+    export, its furnace stand. Where the area's charges are in the
+    assumptions (`electricity_charges.areas`), its grid connection and the
+    lines from its renewables are built from the `network` and `transmission` blocks' parts;
+    anywhere else, and where no area is given, from the proxies (see
+    scripts/solve/connection.py). The plants are in n.meta["connection"].
+
     Single-site mode (`sites is None`): `cf_timeseries` has one column per RES tech
     (names matching keys in `assumptions.res`); every generator sits on a single
     `electricity` bus.
 
     Multi-site mode (`sites` given): `cf_timeseries.columns` is a MultiIndex
     (site_id, tech); each site gets its own `electricity_{site_id}` bus carrying its
-    generators, and an extendable HVDC link connects every site to the demand site
+    generators, and an extendable AC line connects every site to the demand site
     (`demand_site`), which hosts the process chain, storage and any grid import.
     `sites` is indexed by site_id with columns `x` (lon), `y` (lat).
 
@@ -233,12 +243,14 @@ def build_network(
         res_techs = list(cf_timeseries.columns)
         elec_bus = "electricity"
 
-    _add_carriers(n, res_techs=res_techs, route=route, multisite=multisite,
-                  deliver_steel=deliver_steel)
+    _add_carriers(n, res_techs=res_techs, route=route, deliver_steel=deliver_steel)
     if multisite:
         _add_buses_multisite(n, sites, demand_site, route, deliver_steel)
     else:
         _add_buses(n, route, deliver_steel)
+    # The plant's connection, and on an export its furnace's (scripts/solve/connection.py).
+    origin_plant = connection.plant_at(assumptions, "origin", origin_area, elec_bus, "grid_import", origin_wacc)
+    plants = [origin_plant]
 
     _add_generators(n, cf_timeseries, assumptions["res"], origin_wacc, multisite=multisite)
     _add_battery(n, assumptions["battery"], origin_wacc, bus=elec_bus)
@@ -303,10 +315,10 @@ def build_network(
                 f"route '{route}' melts its iron at its destination and needs "
                 f"that market's hourly price series"
             )
-        _add_grid_import(
-            n, destination_price, assumptions["grid"], destination_wacc,
-            bus=DESTINATION_ELEC_BUS, name="destination_supply",
-        )
+        destination_plant = connection.plant_at(assumptions, "destination", destination_area,
+                                                DESTINATION_ELEC_BUS, "destination_supply", destination_wacc)
+        connection.add_grid_supply(n, destination_plant, destination_price, assumptions)
+        plants.append(destination_plant)
         eaf_elec_bus, eaf_iron_bus = DESTINATION_ELEC_BUS, DESTINATION_IRON_BUS
     else:
         eaf_elec_bus, eaf_iron_bus = elec_bus, "iron"
@@ -318,10 +330,11 @@ def build_network(
     )
 
     if multisite:
-        _add_transmission(n, sites, demand_site, assumptions["transmission"], origin_wacc)
+        connection.add_res_lines(n, origin_plant, sites, demand_site, assumptions)
 
     if price_series is not None:
-        _add_grid_import(n, price_series, assumptions["grid"], origin_wacc, bus=elec_bus)
+        connection.add_grid_supply(n, origin_plant, price_series, assumptions)
+    connection.record_plants(n, plants, assumptions)
 
     # A NaN that `add` could not see (one in an hourly series) or an inf, which leaves
     # the solver nothing to report, stops the build too: a key set to NaN because no
@@ -348,15 +361,15 @@ def build_network(
 
 
 def _add_carriers(
-    n: pypsa.Network, res_techs: list[str], route: str, multisite: bool = False,
-    deliver_steel: bool = False,
+    n: pypsa.Network, res_techs: list[str], route: str, deliver_steel: bool = False,
 ) -> None:
     """Register every carrier referenced by a component, before those components are added.
 
     Otherwise PyPSA's consistency check warns ("carriers which are not defined")
     and leaves n.carriers empty, which blocks carrier-aware features (CO2
     constraints, grouped stats). Only the carriers the chosen route actually
-    uses are added; the HVDC carrier is only added in multi-site mode.
+    uses are added; the connection's lines and transformers add their own
+    (scripts/solve/connection.py).
     """
     stem = route_stem(route)
     is_export = route != stem
@@ -380,8 +393,6 @@ def _add_carriers(
         base += ["briquetting"]
     if is_export or deliver_steel:
         base += ["transport"]
-    if multisite:
-        base.append("HVDC")
     carriers = list(dict.fromkeys([*base, *res_techs]))
     n.add("Carrier", carriers)
 
@@ -942,79 +953,3 @@ def _add_steel_store(
         capital_cost=cap_cost,
         marginal_cost=0.0,
     )
-
-
-def _add_grid_import(
-    n: pypsa.Network,
-    price_series: pd.Series,
-    grid_cfg: dict,
-    wacc: float,
-    bus: str = "electricity",
-    name: str = "grid_import",
-) -> None:
-    """Add an extendable grid-import generator with connection charges.
-
-    The optimiser sizes the connection: capacity pays annuitised connection
-    capex plus the yearly per-MW fee; imported energy pays the hourly day-ahead
-    price plus the volumetric fee. Import-only — selling surplus to the grid is
-    deliberately out of scope for now.
-    """
-    cap_cost = (
-        annuity_factor(wacc, grid_cfg["connection_financing_period"])
-        * grid_cfg["connection_capex_eur_per_mw"]
-        + grid_cfg["fee_eur_per_mw_per_year"]
-    )
-    n.add(
-        "Generator",
-        name,
-        bus=bus,
-        carrier="AC",
-        p_nom_extendable=True,
-        capital_cost=cap_cost,
-        marginal_cost=price_series + grid_cfg["fee_eur_per_mwh"],
-    )
-
-
-def _add_transmission(
-    n: pypsa.Network,
-    sites: pd.DataFrame,
-    demand_site: str,
-    trans_cfg: dict,
-    wacc: float,
-) -> None:
-    """Add one extendable bidirectional HVDC link from each RES site to the demand site.
-
-    Capital cost and loss both scale with routed distance: capex per MW is the
-    annuitised €/MW/km times the great-circle distance inflated by an indirect-route
-    factor; efficiency is 1 − losses_pct_per_1000km × km/1000. The optimiser sizes
-    each link (zero where the site is uneconomic), so siting emerges from the LP.
-    """
-    dem = sites.loc[demand_site]
-    cap_per_km = (
-        annuity_factor(wacc, trans_cfg["financing_period"])
-        * trans_cfg["capex_eur_per_mw_per_km"]
-    )
-    loss_per_km = trans_cfg["losses_pct_per_1000km"] / 100.0 / 1000.0
-    route = trans_cfg["indirect_route_factor"]
-
-    for site_id, row in sites.iterrows():
-        if site_id == demand_site:
-            continue
-        length_km = haversine_km(dem["x"], dem["y"], row["x"], row["y"]) * route
-        n.add(
-            "Link",
-            f"hvdc_{site_id}",
-            bus0=f"electricity_{site_id}",
-            bus1=f"electricity_{demand_site}",
-            carrier="HVDC",
-            p_nom_extendable=True,
-            # Unidirectional (default p_min_pu=0): a candidate site is a pure source
-            # (generator only, no load/storage), so power only ever flows site→plant
-            # and reverse capability would never be used. Verified to give an
-            # identical optimum to a bidirectional (p_min_pu=-1) link. NOTE: if
-            # per-site batteries/loads are ever added (so a site can import to
-            # charge), this must become bidirectional again.
-            efficiency=max(0.0, 1.0 - loss_per_km * length_km),
-            capital_cost=cap_per_km * length_km,
-            marginal_cost=0.0,
-        )

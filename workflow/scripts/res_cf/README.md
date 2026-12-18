@@ -188,7 +188,7 @@ the assumptions' `res` block by the column's tech key.
   of all inputs are joined into one frame and each becomes one generator on a
   single electricity bus. Two inputs with the same column name are an error.
 - **Multi-site** (`anchor-colo-n{N}`): triggered when any column
-  contains `@`. Each column becomes a site on its own bus, joined by an HVDC link
+  contains `@`. Each column becomes a site on its own bus, joined by an AC line
   to the demand site, the `demand_site` column's cell. Every CF input of such a run must
   then use `@` columns, so the two groups cannot be mixed in one run.
 

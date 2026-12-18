@@ -53,7 +53,7 @@ COST_GROUPS = [
     ("h2_buffer",       "H₂ buffer",                    light_blue),
     ("res",             "Renewables (capex+opex)",      fca_blue),
     ("battery",         "Battery",                      magenta_red),
-    ("transmission",    "Transmission (HVDC)",          turquois),
+    ("transmission",    "Transmission",                 turquois),
     ("grid",            "Grid (connection + energy)",   dark_gray),
     ("transport",       "Freight",                      light_blue_gray),
     ("destination_electricity", "Destination electricity", highlight_blue),

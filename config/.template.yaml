@@ -321,11 +321,17 @@ steel_store:
 
 grid:
   # Grid connection charges for the grid_import generator: the connection is
-  # sized by the optimiser (extendable) and pays annuitised connection capex
-  # plus a yearly capacity fee per MW; energy drawn pays the day-ahead price
-  # plus a volumetric fee. German HV-level order-of-magnitude eyeballs.
+  # sized by the optimiser (extendable) and pays a yearly capacity fee per MW;
+  # energy drawn pays the day-ahead price plus a volumetric fee.
+  #
+  # The proxy connection of an area without a charges workbook (AUS, BRA),
+  # annualised over `network.financing_period`: a German HV-level
+  # order-of-magnitude eyeball. An area with one builds its connection from the
+  # components of the `network` block instead.
   connection_capex_eur_per_mw: 150_000
-  connection_financing_period: 40
+  # The grid line's length, plant to the TSO's substation, where the connection
+  # is built from its parts.
+  line_length_km: 10
   # One capacity charge and no volumetric one, so every geography is compared on
   # the same single number. At this plant's ~8000 full-load hours it works out
   # near 19 €/MWh, between the German HV band-load position and Hydrogen
@@ -387,14 +393,65 @@ transport:
     DEMO: { ES_SYN: { sea: 17_965 } }
 
 transmission:
-  # HVDC link connecting a candidate RES site to the electrolyser/demand site.
-  # Only used by multi-site scenarios (those with a config/sites_{project}_{scenario}.yaml
-  # overlay, or anchor-colo-n* CF inputs where the anchor cell is the demand
-  # site); single-site scenarios never add a transmission link.
-  capex_eur_per_mw_per_km: 400  # HVDC overhead, order-of-magnitude (PyPSA-Eur-ish)
+  # A dedicated AC overhead line from a candidate RES site to the demand site,
+  # one per site. Only used by multi-site scenarios (those with a
+  # config/sites_{project}_{scenario}.yaml overlay, or anchor-colo-n* CF inputs
+  # where the anchor cell is the demand site); single-site scenarios never add a
+  # transmission link.
+  #
+  # In an area with a charges workbook the line is built from parts: the
+  # `network` block's and the ones below (scripts/solve/connection.py).
+  # Elsewhere (AUS, BRA) it is this proxy rate per MW and km, with the 220 kV
+  # line type's losses, annualised over `network.financing_period`.
+  capex_eur_per_mw_per_km: 400
+  indirect_route_factor: 1.25   # great-circle distance → routed line length
+  # The line type the LP's per-MW and per-km rates of a RES line are spread
+  # over (a modelling choice, see scripts/solve/connection.py).
+  pass1_reference_kv: 220
+  # Double circuits, ACER UIC 2026 averages; the 400 kV line type is the
+  # `network` block's, since the grid line is one too. A rating is one
+  # circuit's thermal rating, the line's firm capacity under n-1 (PyPSA's line
+  # types). The losses are at a current density of 1 A/mm², a share of the
+  # power per 100 km.
+  line_types:
+    "110": { capex_eur_per_km_eu: 360_000, rating_mw: 122.889, losses_share_per_100km: 0.0454559 }
+    "220": { capex_eur_per_km_eu: 580_000, rating_mw: 491.556, losses_share_per_100km: 0.0226741 }
+  # DEA technology catalogue, per MVA read as per MW: the 220 kV busbar's
+  # pooled transformers, n-1.
+  transformers:
+    "220_110": { capex_eur_per_mw_eu: 20_900, unit_mw: 200 }
+
+network:
+  # The parts both the grid connection and the lines from the RES sites are
+  # built from, where the area has a charges workbook (DEU, ESP, FRA): the costs
+  # below are European, as their `_eu` says. An area without one keeps the
+  # proxies, `grid.connection_capex_eur_per_mw` and
+  # `transmission.capex_eur_per_mw_per_km`. What the workbook's tariff charges
+  # on top (the German Baukostenzuschuss, the share TURPE covers in France) is
+  # in the charges workbooks.
+  #
+  # The grid side: per line, 2 bays at the TSO's substation, a 400 kV double
+  # circuit of `grid.line_length_km` and 2 incoming bays at the plant; 400/110 kV
+  # transformers with n-1, each with a bay on either side; one coupler bay per
+  # busbar voltage. The RES side: per line a double circuit of the cheapest
+  # voltage with 2 bays at the plant, a 400 kV one landing on the 400 kV busbar
+  # and its transformers. The LP prices them per MW, and the cheapest tariff
+  # regime is solved again with whole units (scripts/solve/connection.py).
+  #
+  # Both sides, the BKZ and the proxies (`grid.connection_capex_eur_per_mw`,
+  # `transmission.capex_eur_per_mw_per_km`) alike.
   financing_period: 40
-  losses_pct_per_1000km: 3.0    # ~3% / 1000 km, applied as link efficiency
-  indirect_route_factor: 1.25   # great-circle distance → routed cable length
+  fom_share_of_capex_per_year_eu: 0.015   # DEA, of every component's capex
+  bay:
+    capex_eur_per_kv_eu: 6050             # ACER UIC 2026, average, busbar included
+  # The 400 kV double circuit: the grid line, and a RES line at 400 kV. Rating
+  # and losses as `transmission.line_types`.
+  line_types:
+    "400": { capex_eur_per_km_eu: 1_460_000, rating_mw: 1698.1026, losses_share_per_100km: 0.0131271 }
+  # DEA technology catalogue, per MVA read as per MW.
+  transformers:
+    "400_110": { capex_eur_per_mw_eu: 20_800, unit_mw: 300 }
+    losses_share: 0.01                    # each transformation, both sides'
 
 emissions:
   # What the run's energy and freight put into the air. Accounting only, apart

@@ -44,7 +44,7 @@ def _solve(route="h2-dri-eaf", cf=None, price=PRICE, destination_price=None, are
     legs = {"sea": 17_965} if route.endswith("-export") else None
     n = build_network(route, TEMPLATE, cf if cf is not None else pd.DataFrame(index=INDEX),
                       price_series=price, transport_legs=legs, destination_price=destination_price)
-    grid_cfg = TEMPLATE["grid"]
+    connection_cfg = TEMPLATE["network"]
     areas = {"DEU": area or _area()}
     wacc = TEMPLATE["finance"]["origin_wacc"]
     meters = [national_fees.Meter(name, areas["DEU"], series, wacc)
@@ -59,8 +59,8 @@ def _solve(route="h2-dri-eaf", cf=None, price=PRICE, destination_price=None, are
     def solve(n, extra_functionality):
         return n.optimize(solver_name="highs", solver_options=SOLVER, extra_functionality=extra_functionality)
 
-    n, combo, tried = national_fees.solve_cheapest(n, "test", meters, grid_cfg, solve, extra)
-    outcome = national_fees.record(n, meters, combo, tried, grid_cfg, areas, "DEU", "DEU", rates)
+    n, combo, tried = national_fees.solve_cheapest(n, "test", meters, connection_cfg, solve, extra)
+    outcome = national_fees.record(n, meters, combo, tried, connection_cfg, areas, "DEU", "DEU", rates)
     n.meta["national_charges"] = outcome
     return n, outcome
 
@@ -636,9 +636,9 @@ def test_the_report_says_how_each_side_was_charged(tmp_path):
     def solve(n, extra_functionality):
         return n.optimize(solver_name="highs", solver_options=SOLVER, extra_functionality=extra_functionality)
 
-    n, combo, tried = national_fees.solve_cheapest(n, "test", meters, assumptions["grid"], solve,
+    n, combo, tried = national_fees.solve_cheapest(n, "test", meters, assumptions["network"], solve,
                                                    lambda n, snapshots: _tie_battery_inverter(n, snapshots))
-    n.meta["national_charges"] = national_fees.record(n, meters, combo, tried, assumptions["grid"], areas,
+    n.meta["national_charges"] = national_fees.record(n, meters, combo, tried, assumptions["network"], areas,
                                                       "AUS", "DEU", rates)
     assert list(combo) == ["destination_supply"]
     run = {"run": "AUS-DEU", "origin": "AUS", "destination": "DEU", "route": "moe-eaf-export",

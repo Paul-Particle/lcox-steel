@@ -34,7 +34,7 @@ import pyarrow.parquet as pq
 import pypsa
 from snakemake.script import Snakemake
 
-from scripts.solve import national_fees
+from scripts.solve import connection, national_fees
 from scripts.solve._helpers_solve import find_transport_legs, read_run_inputs
 from scripts.solve.build_network import build_network, load_assumptions
 
@@ -73,7 +73,7 @@ def _assemble_multisite_cf(
 
     - a `demand_site` Arrow-metadata key naming one of the file's own columns
       (the anchor-colo case): that column's site doubles as the plant bus, so
-      the anchor generator sits directly on the demand bus (its HVDC link is
+      the anchor generator sits directly on the demand bus (its line is
       skipped by build_network);
     - otherwise `plant_xy`, the area's own representative point, added as
       site_id "plant" (the multi-n* sweep case).
@@ -224,7 +224,7 @@ def main(snakemake: Snakemake) -> None:
     price_series = pd.read_parquet(grid_path)["price"] if grid_path is not None else None
 
     # Multi-site mode (one electricity bus per candidate site, distance-costed
-    # HVDC links to the demand site) is triggered by the CF data itself: the
+    # AC lines to the demand site) is triggered by the CF data itself: the
     # multi-n* and anchor-colo-n* variants name their columns '{tech}@{cell}',
     # one column per candidate cell. A single-cell input has no '@' and stays
     # on one bus.
@@ -305,6 +305,7 @@ def main(snakemake: Snakemake) -> None:
         route, assumptions, cf_timeseries, price_series,
         sites=sites, demand_site=demand_site, transport_legs=transport_legs,
         destination_price=destination_price,
+        origin_area=run_inputs["origin"], destination_area=run_inputs["destination"],
     )
 
     # Each area's own charges where it has a charges workbook (the scenario's
@@ -346,11 +347,19 @@ def main(snakemake: Snakemake) -> None:
 
     # Once per combination of the grid connections' tariff regimes, and the
     # cheapest kept (see national_fees): n from here on, which may be a copy. A
-    # run with no workbook area has one combination and solves once.
+    # run with no workbook area has one combination and solves once. Where the
+    # connection is built from its parts, the regimes are compared on its whole
+    # units, and the cheapest is solved once more with them fixed
+    # (scripts/solve/connection.py).
+    plants = connection.plants_of(n)
     n, combo, tried = national_fees.solve_cheapest(
-        n, run, meters, assumptions["grid"], solve, extra_functionality)
+        n, run, meters, assumptions["network"], solve, extra_functionality,
+        whole_units=connection.whole_units_adjustment(plants, assumptions))
+    if any(plant.european for plant in plants):
+        connection.fix_and_resolve(n, run, assumptions, solve,
+                                   national_fees.regime_extra(combo, meters, extra_functionality))
     n.meta["national_charges"] = national_fees.record(
-        n, meters, combo, tried, assumptions["grid"], charge_areas, run_inputs["origin"],
+        n, meters, combo, tried, assumptions["network"], charge_areas, run_inputs["origin"],
         run_inputs["destination"], consumption_rates)
 
     battery_energy_mwh = n.stores.at["battery", "e_nom_opt"]

@@ -632,6 +632,32 @@ REPORT_FIELDS = {
     # the route picks, and `iron_produced_mt` (or `hbi_produced_mt` where the
     # route briquettes) over `steel_produced_mt` gives it from the run itself.
 
+    # The whole units a plant's connection was solved with, where it is built
+    # from its parts (an area with a charges workbook, see
+    # scripts/solve/connection.py); blank where it is a proxy. Their cost is in
+    # `cost_grid_connection_capex_*` (the grid side) and `cost_transmission_*`
+    # (the lines from the renewables). The grid's 400 kV double circuits to the
+    # TSO's substation, the 400/110 kV and 220/110 kV transformers (n-1
+    # included), one coupler per busbar voltage, the bays at the TSO's
+    # substation and the plant's by voltage. An export furnace's own connection
+    # under `destination_`. Each line from a RES site adds `{line}_gw_opt` and
+    # `{line}_km`, and where built from its parts `{line}_line_kv` and
+    # `{line}_lines`, after the declared fields.
+    **{f"{prefix}{field}": UNDEFINED
+       for prefix, fields in (("", ("grid_lines", "transformers_400_110", "transformers_220_110",
+                                    "busbar_couplers", "tso_bays", "plant_bays_110kv", "plant_bays_220kv",
+                                    "plant_bays_400kv")),
+                              ("destination_", ("grid_lines", "transformers_400_110", "busbar_couplers",
+                                                "tso_bays", "plant_bays_110kv", "plant_bays_400kv")))
+       for field in fields},
+    # The cheapest regime's objective as the LP priced the connection per MW, and
+    # once more with its whole units fixed, whose yearly cost is in no network
+    # cost; and what the per-MW price of the same units came to.
+    "connection_pass1_objective_meur": UNDEFINED,
+    "connection_pass2_objective_meur": UNDEFINED,
+    "connection_whole_units_meur": UNDEFINED,
+    "connection_pass1_linear_meur": UNDEFINED,
+
     # Built capacity.
     **{f"{field_stem(tech)}_gw_opt": ZERO for tech in RES_TECHS},
     # What it delivered in a year, and what it could have but was switched off
