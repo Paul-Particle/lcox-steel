@@ -345,21 +345,33 @@ def test_a_charges_workbook_for_an_area_the_config_does_not_know_stops_the_build
     assert not (outputs_in_tmp / "generated").exists()
 
 
-def test_a_charges_workbook_without_connection_costs_stops_the_build(outputs_in_tmp, monkeypatch):
-    """Every charges workbook prices building the connection, so one that gives
-    none is an error in the workbook, not a cue to fall back on the grid block."""
+def test_a_charges_workbook_that_still_prices_the_physical_connection_stops_the_build(outputs_in_tmp, monkeypatch):
+    """The connection's lines, bays and transformers are the assumptions' `connection`
+    block, so a workbook's `extension_capex` would charge them twice."""
     build_charges = generate_inputs._tariff.build_charges
 
-    def without_connection_costs(path, area):
+    def with_extension_capex(path, area):
         charges = build_charges(path, area)
         if area == "FRA":
-            charges["connection"] = {"capex_eur_per_mw": 0.0, "capex_eur": 0.0, "components": {}}
+            charges["connection"]["components"]["extension_capex"] = {"capex_eur_per_mw": 4400.0,
+                                                                      "capex_eur": 34.86e6}
         return charges
 
-    monkeypatch.setattr(generate_inputs._tariff, "build_charges", without_connection_costs)
-    with pytest.raises(ValueError, match=r"FRA.xlsx gives no connection costs"):
+    monkeypatch.setattr(generate_inputs._tariff, "build_charges", with_extension_capex)
+    with pytest.raises(ValueError, match=r"FRA.xlsx prices the physical connection \(\['extension_capex'\]\)"):
         generate_inputs.main()
     assert not (outputs_in_tmp / "generated").exists()
+
+
+def test_each_area_s_connection_charges_reach_its_overlays(outputs_in_tmp):
+    """What a tariff charges for connecting on top of the connection itself: DEU's
+    BKZ per MW, ESP nothing, FRA nothing but the share TURPE covers."""
+    generate_inputs.main()
+    expected = {"DEU": (96_910, 0), "ESP": (0, 0), "FRA": (0, 0.3)}
+    for area, (per_mw, covered) in expected.items():
+        overlay_path = next((outputs_in_tmp / "overlays").glob(f"domestic-{area}-*.yaml"))
+        block = yaml.safe_load(overlay_path.read_text())["electricity_charges"]["areas"][area]["connection"]
+        assert (block["capex_eur_per_mw"], block["covered_share"], block["capex_eur"]) == (per_mw, covered, 0)
 
 
 def test_an_override_naming_a_sensitivity_row_takes_that_level():

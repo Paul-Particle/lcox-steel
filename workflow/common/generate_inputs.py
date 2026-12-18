@@ -184,8 +184,9 @@ def read_charges_workbooks(charges_dir: Path, areas: dict) -> dict[str, dict]:
 
     Each carries its workbook's path, relative to the repository, and the
     workbook's SHA-256, by which the solve tells a workbook edited since from
-    the one its overlay was written from. A workbook that gives no connection
-    costs stops the build.
+    the one its overlay was written from. The physical connection is built
+    from the assumptions' `network` and `transmission` blocks, so a workbook that still prices
+    it (an `extension_capex` row) stops the build rather than charge it twice.
     """
     charges = {}
     for path in sorted(charges_dir.glob("*.xlsx")):
@@ -195,11 +196,13 @@ def read_charges_workbooks(charges_dir: Path, areas: dict) -> dict[str, dict]:
         if area not in areas:
             raise ValueError(f"{path}: {area!r} is not an area of config.yaml's `areas`")
         block = _tariff.build_charges(path, area)
-        # Every workbook prices building the connection; without it a grid run
-        # would build one for free.
-        if not (block.get("connection") or {}).get("components"):
-            raise ValueError(f"{path} gives no connection costs (no connection_capex_eur_per_mw or "
-                             f"connection_capex_eur row)")
+        # The connection's lines, bays and transformers are the assumptions'
+        # `network` and `transmission` blocks; the workbook keeps only what the tariff charges on
+        # top of them (the German BKZ, the share TURPE covers).
+        priced_twice = sorted(set((block.get("connection") or {}).get("components") or {}) & {"extension_capex"})
+        if priced_twice:
+            raise ValueError(f"{path} prices the physical connection ({priced_twice}), which the assumptions' "
+                             f"`network` and `transmission` blocks build; remove the rows")
         source = path.resolve()
         source = source.relative_to(REPO_ROOT) if source.is_relative_to(REPO_ROOT) else source
         charges[area] = {"area": area, "source": source.as_posix(),

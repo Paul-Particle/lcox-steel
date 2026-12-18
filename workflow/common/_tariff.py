@@ -106,15 +106,21 @@ Where the regimes come from, in the tariff sheet's terms:
 
 What stays out of the regimes:
 
-* **connection costs** — `connection_capex_eur_per_mw` and `connection_capex_eur`
+* **connection charges** — `connection_capex_eur_per_mw` and `connection_capex_eur`
   rows, paid once when the connection is built and the same whichever regime
-  bills it. They replace the config's `grid.connection_capex_eur_per_mw`; the
-  solve annualises both over the config's `grid.connection_financing_period`
-  (see scripts/solve/national_fees.py). The part per MW sizes the connection.
-  The fixed one-off sum is owed for building a connection at all, a yes/no
+  bills it: what the tariff charges for connecting, on top of the connection's
+  lines, bays and transformers, which the config's `network` and `transmission` blocks build
+  (scripts/solve/connection.py). DEU: the Baukostenzuschuss per MW. The solve
+  annualises both over the config's `network.financing_period` (see
+  scripts/solve/national_fees.py). The part per MW sizes the connection. The
+  fixed one-off sum is owed for building a connection at all, a yes/no
   decision an LP could only price with a binary variable; as every grid run of
   a workbook area builds one (see the tiers above), it is a constant instead,
   which the solve adds to every regime's cost.
+* **the covered share** — a `covered_share` row that applies to
+  `connection_capex`: the share of the grid side's lines, bays, transformers
+  and couplers the tariff pays for (FRA: TURPE covers 30 %), so the plant pays
+  the rest. The lines from its renewables are its own and paid in full.
 * **the capacity tax** — `peak_import_eur_per_mw_per_year` rows (FRA's
   capacity_tax): a rate on the plant's reference power, its average import
   over the peak hours of the year's peak days (the workbook's `peak_periods`
@@ -148,6 +154,9 @@ PERCENT_OF = "percent_of"  # a percentage of other rows, after any discount (the
 CONSUMPTION = "consumption_eur_per_mwh"  # per MWh consumed, own renewables included
 PEAK_IMPORT = "peak_import_eur_per_mw_per_year"  # per MW imported on average in the peak hours (the French capacity tax)
 CONNECTION = ("connection_capex_eur", "connection_capex_eur_per_mw")  # paid once for the connection
+COVERED_SHARE = "covered_share"  # the share of the grid side's physical connection the tariff pays (TURPE)
+# What a covered_share row's applies_to must name: the physical connection.
+CONNECTION_CAPEX = "connection_capex"
 # The key a component's €/MWh by tariff period sits under, in a regime and in the hourly fee.
 BY_PERIOD = "energy_eur_per_mwh_by_period"
 CAPACITY_BY_PERIOD = "capacity_eur_per_mw_per_year_by_period"
@@ -173,6 +182,7 @@ UNITS = {
     PEAK_IMPORT: "EUR/MW/yr",
     "connection_capex_eur": "EUR",
     "connection_capex_eur_per_mw": "EUR/MW",
+    COVERED_SHARE: "factor",
 }
 # What the `period` column can hold a rate for so far: a €/MWh, charged on the
 # import in that period's hours (see read_period_calendar), and a €/MW/yr,
@@ -1126,20 +1136,34 @@ def _no_dearer(cheaper: Regime, than: Regime) -> bool:
             and below(than.price_share_by_period, cheaper.price_share_by_period))
 
 
-def _connection(rows: pd.DataFrame) -> dict:
-    """The one-off cost of building the connection: per MW, and in one sum.
+def _connection(rows: pd.DataFrame, source: str = "") -> dict:
+    """What the tariff charges for building the connection: per MW, in one sum,
+    and the share of the physical connection it covers.
 
-    Each in total and by component, e.g. the Netzanschlusskosten with a part per
-    MW and a fixed part, and the Baukostenzuschuss per MW.
+    The charges each in total and by component, e.g. the Baukostenzuschuss per
+    MW. The covered share (FRA's TURPE: 0.3) is of the grid side's lines, bays,
+    transformers and couplers, which the config's `network` and `transmission` blocks price;
+    0 where the tariff covers none.
     """
     components = {}
     for row in rows[rows["model_variable"].isin(CONNECTION)].itertuples():
         entry = components.setdefault(row.component, {"capex_eur_per_mw": 0.0, "capex_eur": 0.0})
         key = "capex_eur" if row.model_variable == "connection_capex_eur" else "capex_eur_per_mw"
         entry[key] += row.value
+    covered = rows[rows["model_variable"] == COVERED_SHARE]
+    misapplied = sorted(row.component for row in covered.itertuples()
+                        if _applies_to(getattr(row, "applies_to", None)) != [CONNECTION_CAPEX])
+    if misapplied:
+        raise ValueError(f"{source}: {COVERED_SHARE} rows {misapplied} must apply to {CONNECTION_CAPEX!r} alone")
+    if len(covered) > 1:
+        raise ValueError(f"{source}: {len(covered)} {COVERED_SHARE} rows; give one")
+    share = float(covered["value"].iloc[0]) if len(covered) else 0.0
+    if not 0.0 <= share <= 1.0:
+        raise ValueError(f"{source}: {COVERED_SHARE} {share} is not a share between 0 and 1")
     return {
         "capex_eur_per_mw": _num(sum(entry["capex_eur_per_mw"] for entry in components.values())),
         "capex_eur": _num(sum(entry["capex_eur"] for entry in components.values())),
+        COVERED_SHARE: _num(share),
         "components": {name: {key: _num(value) for key, value in entry.items()}
                        for name, entry in components.items()},
     }
@@ -1169,7 +1193,7 @@ def _consumer_charges(tariff: pd.DataFrame, consumer: str, source: str) -> dict:
         "grid": {"regimes": [piece.to_dict() for piece in build_regimes(rows, source)]},
         "consumption": {"eur_per_mwh": _num(rate),
                         "components": {name: _num(value) for name, value in components.items()}},
-        "connection": _connection(rows),
+        "connection": _connection(rows, source),
         "capacity_tax": _capacity_tax(rows, source),
     }
 
@@ -1227,8 +1251,9 @@ def build_charges(path: Path, area: str) -> dict:
 
     What a plant charged as `CONSUMER` pays: `grid`, the regimes the solve
     tries where the run buys grid power; `consumption`, the charge on every
-    MWh the plant's processes draw; `connection`, the one-off cost of building
-    the grid connection; `capacity_tax`, the charge on the import in the peak
+    MWh the plant's processes draw; `connection`, what the tariff charges for
+    building the grid connection and the share of it it covers; `capacity_tax`,
+    the charge on the import in the peak
     hours. A row with no consumer bills every consumer; a row naming another
     (DEU's `standard`) is left out.
     """
